@@ -19,7 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -r requirements-dev.lock.txt
       - name: Test
         run: pytest
       - name: Lint

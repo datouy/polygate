@@ -1,19 +1,28 @@
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    POLYGATE_PORT=8000 \
+    POLYGATE_LOG_FORMAT=json
+
+RUN groupadd --system --gid 10001 polygate \
+    && useradd --system --uid 10001 --gid polygate --create-home polygate
 
 WORKDIR /app
 
-# 先装依赖，利用 Docker 层缓存
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.lock.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.lock.txt
 
-COPY . .
+COPY --chown=polygate:polygate . /app
+RUN mkdir -p /app/data \
+    && chown -R polygate:polygate /app/data
 
-# 通过挂载 config.yaml 提供真实配置；未挂载时回退到 config.example.yaml（空 Key 仅告警）
-ENV POLYGATE_PORT=8000
+USER 10001:10001
 
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
 
 CMD ["python", "run.py"]

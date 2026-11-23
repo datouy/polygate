@@ -1,19 +1,72 @@
+name: polygate
+
 services:
   polygate:
-    build: .
+    build:
+      context: .
     container_name: polygate
+    init: true
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${POLYGATE_PORT:-8000}:8000"
     environment:
+      POLYGATE_HOST: "0.0.0.0"
       POLYGATE_PORT: "8000"
       POLYGATE_CONFIG: /app/config.yaml
-      # 数据库路径必须落在挂载卷 /app/data 内，
-      # 否则容器重建后用量/成本/请求日志/面板配置覆盖全部丢失。
       POLYGATE_DB_PATH: /app/data/polygate.db
-      # 上游 Key 通过环境变量注入，config.yaml 里用 ${DEEPSEEK_API_KEY} 等引用
-      # DEEPSEEK_API_KEY: ""
-      # DASHSCOPE_API_KEY: ""
+      POLYGATE_REQUIRE_SECURE: "1"
+      POLYGATE_ADMIN_USERNAME: ${POLYGATE_ADMIN_USERNAME:-admin}
+      POLYGATE_ADMIN_PASSWORD: ${POLYGATE_ADMIN_PASSWORD:?set POLYGATE_ADMIN_PASSWORD in .env}
+      POLYGATE_MASTER_KEY: ${POLYGATE_MASTER_KEY:?set POLYGATE_MASTER_KEY in .env}
+      POLYGATE_REDIS_URL: ${POLYGATE_REDIS_URL:-}
+      POLYGATE_LOG_FORMAT: ${POLYGATE_LOG_FORMAT:-json}
+      POLYGATE_LOG_LEVEL: ${POLYGATE_LOG_LEVEL:-INFO}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    stop_grace_period: 30s
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  redis:
+    image: redis:7.4-alpine
+    profiles: ["redis"]
+    container_name: polygate-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - ./data/redis:/data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 320m
+    pids_limit: 128
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
