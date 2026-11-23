@@ -22,6 +22,8 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
+
 REF_PREFIX = "secret://"
 _CHECK = b"polygate-provider-secrets-v1"
 
@@ -107,6 +109,12 @@ class ProviderSecretStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+            ensure_schema_version(
+                self._conn,
+                "secrets",
+                SCHEMA_VERSIONS["secrets"],
+                "encrypted provider credential store",
+            )
         self._verify_master_key()
 
     def _encrypt(self, value: bytes) -> str:

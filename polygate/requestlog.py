@@ -9,6 +9,7 @@ import threading
 import time
 
 from .db import BatchWriter
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (
@@ -151,6 +152,12 @@ class RequestLog:
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
         self._migrate()
+        ensure_schema_version(
+            self._conn,
+            "request_log",
+            SCHEMA_VERSIONS["request_log"],
+            "request log, attempt groups and replay bodies",
+        )
 
     def _migrate(self) -> None:
         """为旧库补齐新增列与索引。"""
@@ -192,6 +199,7 @@ class RequestLog:
         upstream_model: str | None = None,
         client: str = "",
         logical_id: str = "",
+        ts: float | None = None,
     ) -> None:
         req_json, req_truncated = _encode_request(request)
         resp_json, truncated = _encode_response(response)
@@ -202,7 +210,7 @@ class RequestLog:
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         )
         params = (
-            req_id, logical_id, time.time(), endpoint, model, provider, key_label, client, status,
+            req_id, logical_id, float(ts if ts is not None else time.time()), endpoint, model, provider, key_label, client, status,
             status_code, latency_ms, req_json, resp_json, error, upstream_model,
             int(truncated),
         )

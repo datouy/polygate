@@ -29,6 +29,36 @@ class EmbeddingsRequest(BaseModel):
     input: Any
 
 
+class ResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    input: Any = None
+    stream: bool = False
+
+
+class ImagesGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    prompt: Any
+
+
+class SpeechRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    input: Any
+
+
+class RerankRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    query: Any
+    documents: Any
+
+
 class ReplayLabRequest(BaseModel):
     """管理员发起的多模型请求重放。"""
 
@@ -54,6 +84,8 @@ class ClientKeyCreate(BaseModel):
     monthly_budget: float = Field(default=0, ge=0)
     expires_at: float | None = Field(default=None, gt=0)
     note: str = Field(default="", max_length=500)
+    workspace: str = Field(default="default", min_length=1, max_length=80)
+    department: str = Field(default="", max_length=120)
 
     @field_validator("name")
     @classmethod
@@ -81,6 +113,8 @@ class ClientKeyPatch(BaseModel):
     monthly_budget: float | None = Field(default=None, ge=0)
     expires_at: float | None = Field(default=None, gt=0)
     note: str | None = Field(default=None, max_length=500)
+    workspace: str | None = Field(default=None, min_length=1, max_length=80)
+    department: str | None = Field(default=None, max_length=120)
 
     @field_validator("name")
     @classmethod
@@ -163,7 +197,16 @@ class ModelPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=200)
-    kind: Literal["chat", "embeddings", "audio"] = "chat"
+    kind: Literal[
+        "chat",
+        "embeddings",
+        "audio",
+        "responses",
+        "images",
+        "speech",
+        "translation",
+        "rerank",
+    ] = "chat"
     providers: list[ModelRoutePatch] = Field(min_length=1, max_length=100)
     capabilities: list[str] = Field(default_factory=list, max_length=100)
 
@@ -187,6 +230,38 @@ class BudgetPatch(BaseModel):
     default_max_output_tokens: int | None = Field(default=None, gt=0)
     bytes_per_token: float | None = Field(default=None, gt=0)
     reservation_ttl: float | None = Field(default=None, gt=0)
+
+
+class AdminLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=512)
+
+
+class AdminUserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=10, max_length=512)
+    role: Literal["viewer", "operator", "owner"] = "operator"
+    display_name: str = Field(default="", max_length=120)
+
+
+class AdminUserPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: str | None = Field(default=None, min_length=10, max_length=512)
+    role: Literal["viewer", "operator", "owner"] | None = None
+    display_name: str | None = Field(default=None, max_length=120)
+    active: bool | None = None
+
+
+class ConfigRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version_id: int = Field(gt=0)
+    revision: str | None = Field(default=None, max_length=128)
 
 
 class ConfigPatch(BaseModel):

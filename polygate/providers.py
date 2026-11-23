@@ -34,6 +34,41 @@ class Provider:
         return f"{base}/audio/transcriptions"
 
     @property
+    def responses_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/responses"):
+            return base
+        return f"{base}/responses"
+
+    @property
+    def images_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/images/generations"):
+            return base
+        return f"{base}/images/generations"
+
+    @property
+    def speech_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/audio/speech"):
+            return base
+        return f"{base}/audio/speech"
+
+    @property
+    def translations_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/audio/translations"):
+            return base
+        return f"{base}/audio/translations"
+
+    @property
+    def rerank_url(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/rerank"):
+            return base
+        return f"{base}/rerank"
+
+    @property
     def models_url(self) -> str:
         return f"{self.base_url.rstrip('/')}/models"
 

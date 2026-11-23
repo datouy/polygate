@@ -15,3 +15,8 @@ config.yaml
 dist/
 build/
 *.egg-info/
+backups/
+data/
+pip-report*.json
+.coverage
+htmlcov/

@@ -93,6 +93,31 @@ def _month_start_ts(now: float | None = None) -> float:
     return time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, t.tm_wday, t.tm_yday, t.tm_isdst))
 
 
+def _quota_keys(client: str, now: float | None = None) -> tuple[str, str, int, int]:
+    current = time.localtime(now)
+    day_key = f"polygate:quota:daily:{current.tm_year:04d}-{current.tm_mon:02d}-{current.tm_mday:02d}:{client}"
+    month_key = f"polygate:quota:monthly:{current.tm_year:04d}-{current.tm_mon:02d}:{client}"
+    next_day = time.mktime(
+        (
+            current.tm_year,
+            current.tm_mon,
+            current.tm_mday + 1,
+            0,
+            0,
+            0,
+            current.tm_wday + 1,
+            current.tm_yday + 1,
+            -1,
+        )
+    )
+    if current.tm_mon == 12:
+        next_month = time.mktime((current.tm_year + 1, 1, 1, 0, 0, 0, 0, 1, -1))
+    else:
+        next_month = time.mktime((current.tm_year, current.tm_mon + 1, 1, 0, 0, 0, 0, 1, -1))
+    now_ts = time.time() if now is None else float(now)
+    return day_key, month_key, max(60, int(next_day - now_ts + 60)), max(300, int(next_month - now_ts + 300))
+
+
 class QuotaChecker:
     """配额与预算检查（无状态，读 DB + 内存限流器）。
 
@@ -136,18 +161,41 @@ class QuotaChecker:
             self._usage_cache[client] = loaded
             return loaded
 
-    def reserve(self, policy: ClientPolicy, client: str) -> str | None:
+    def reserve(self, policy: ClientPolicy, client: str, limiter=None) -> str | None:
         """Atomically reserve one logical request before checking its limits."""
         if policy is None or (not policy.daily_calls and not policy.monthly_calls and not policy.monthly_budget):
             return None
         usage = self._usage_for(client)
         with self._usage_lock:
+            if self._budget is None and policy.monthly_budget > 0 and usage["spent"] >= policy.monthly_budget:
+                return f"client monthly budget exceeded ({usage['spent']:.4f}/{policy.monthly_budget:g})"
+
+        limiter = limiter if limiter is not None else self._limiter
+        reserve_quota = getattr(limiter, "reserve_quota", None)
+        if (policy.daily_calls > 0 or policy.monthly_calls > 0) and callable(reserve_quota):
+            daily_key, monthly_key, daily_ttl, monthly_ttl = _quota_keys(client)
+            result = reserve_quota(
+                f"client:{client}",
+                daily_key=daily_key,
+                monthly_key=monthly_key,
+                daily_limit=max(0, int(policy.daily_calls)),
+                monthly_limit=max(0, int(policy.monthly_calls)),
+                daily_ttl=daily_ttl,
+                monthly_ttl=monthly_ttl,
+            )
+            if result.get("available"):
+                with self._usage_lock:
+                    usage["daily"] = int(result.get("daily", usage["daily"]))
+                    usage["monthly"] = int(result.get("monthly", usage["monthly"]))
+                if not result.get("allowed"):
+                    return str(result.get("reason") or "client quota exceeded")
+                return None
+
+        with self._usage_lock:
             if policy.daily_calls > 0 and usage["daily"] >= policy.daily_calls:
                 return f"client daily quota exceeded ({usage['daily']}/{policy.daily_calls})"
             if policy.monthly_calls > 0 and usage["monthly"] >= policy.monthly_calls:
                 return f"client monthly quota exceeded ({usage['monthly']}/{policy.monthly_calls})"
-            if self._budget is None and policy.monthly_budget > 0 and usage["spent"] >= policy.monthly_budget:
-                return f"client monthly budget exceeded ({usage['spent']:.4f}/{policy.monthly_budget:g})"
             # Failed calls still consume a logical request quota, matching the
             # pre-existing request-log based semantics.
             usage["daily"] += 1
@@ -198,11 +246,15 @@ class QuotaChecker:
         }
         if reservation.reason or reservation.lease is None:
             return reservation.reason or "client monthly budget exceeded", None, info
-        return None, {
-            "id": reservation.lease.id,
-            "reserved": reservation.lease.reserved_cost,
-            "expires_at": reservation.lease.expires_at,
-        }, info
+        return (
+            None,
+            {
+                "id": reservation.lease.id,
+                "reserved": reservation.lease.reserved_cost,
+                "expires_at": reservation.lease.expires_at,
+            },
+            info,
+        )
 
     def settle_budget(self, ticket: dict | None, actual_cost: float) -> None:
         if self._budget is None or not ticket:

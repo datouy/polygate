@@ -8,6 +8,7 @@
     requests: "请求",
     diagnostics: "诊断",
     settings: "设置",
+    governance: "治理与审计",
   };
 
   const PAGE_LOADERS = {
@@ -17,11 +18,16 @@
     requests: loadRequests,
     diagnostics: loadDiagnostics,
     settings: loadSettings,
+    governance: loadGovernance,
   };
 
   const state = {
     page: null,
-    key: localStorage.getItem("polygate_key") || "change-me",
+    key: localStorage.getItem("polygate_key") || "",
+    identity: null,
+    adminUsers: [],
+    configHistory: [],
+    auditEvents: [],
     loading: new Set(),
     refreshTimer: null,
     historyDays: 7,
@@ -36,6 +42,11 @@
     validatedModelSignature: "",
     status: null,
     config: null,
+    demoInfo: null,
+    demoProgress: {},
+    demoRequestId: "",
+    lastRequestId: "",
+    lastProvider: "",
     uiState: {},
     toastTimer: null,
   };
@@ -149,9 +160,30 @@
     return fallback;
   }
 
+  function cookieValue(name) {
+    const prefix = `${encodeURIComponent(name)}=`;
+    const entry = document.cookie.split("; ").find((item) => item.startsWith(prefix));
+    return entry ? decodeURIComponent(entry.slice(prefix.length)) : "";
+  }
+
+  function canOperate() {
+    return Boolean(state.identity?.permissions?.operate);
+  }
+
+  function canManage() {
+    return Boolean(state.identity?.permissions?.manage);
+  }
+
   async function api(path, options = {}) {
-    const headers = { Authorization: `Bearer ${state.key}` };
-    const init = { method: options.method || "GET", headers };
+    const headers = { ...(options.headers || {}) };
+    const method = options.method || "GET";
+    const requestKey = options.key !== undefined ? options.key : state.key;
+    if (requestKey) headers.Authorization = `Bearer ${requestKey}`;
+    if (!["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) {
+      const csrf = cookieValue("polygate_csrf");
+      if (csrf) headers["X-CSRF-Token"] = csrf;
+    }
+    const init = { method, headers, credentials: "same-origin" };
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
@@ -162,16 +194,20 @@
       const text = await response.text();
       try { payload = text ? JSON.parse(text) : null; } catch { payload = null; }
       const message = errorMessage(payload, `HTTP ${response.status}`);
-      const isAuth = response.status === 401 || response.status === 403;
-      setConnection("error", isAuth ? "密钥无效" : "连接异常");
-      if (isAuth && !$("#key-dialog").open) {
-        window.setTimeout(() => openKeyDialog("密钥无效"), 0);
+      setConnection(
+        "error",
+        response.status === 401 ? "未登录" : response.status === 403 ? "权限不足" : "连接异常",
+      );
+      if (response.status === 401 && !options.silentAuth && !$("#key-dialog").open) {
+        window.setTimeout(() => openKeyDialog("身份已失效，请重新登录"), 0);
       }
       const error = new Error(message);
       error.status = response.status;
       throw error;
     }
     setConnection("connected", "已同步");
+    state.lastRequestId = response.headers.get("x-request-id") || "";
+    state.lastProvider = response.headers.get("x-polygate-provider") || "";
     if (response.status === 204) return null;
     const text = await response.text();
     return text ? JSON.parse(text) : null;
@@ -379,13 +415,158 @@
     return items;
   }
 
+  function demoCompletedCount(info) {
+    return (info?.steps || []).filter((step) => state.demoProgress[step.id] === "done").length;
+  }
+
+  function renderDemoGuide(info, status) {
+    const guide = $("#demo-guide");
+    const firstRun = $("#first-run-guide");
+    const enabled = Boolean(info?.enabled);
+    guide.hidden = !enabled;
+    if (enabled) {
+      state.demoInfo = info;
+      $("#demo-title").textContent = info.title || "十分钟看懂 polygate";
+      $("#demo-subtitle").textContent = info.subtitle || "";
+      const completed = demoCompletedCount(info);
+      $("#demo-progress").textContent = `${completed} / ${info.steps?.length || 0}`;
+      $("#demo-steps").innerHTML = (info.steps || []).map((step, index) => {
+        const done = state.demoProgress[step.id] === "done";
+        const blocked = !canOperate() || (step.id === "budget" && !canManage());
+        return `<button class="demo-step${done ? " done" : ""}" type="button" data-demo-step="${escapeHtml(step.id)}"${blocked ? " disabled" : ""}>
+          <div><strong>${escapeHtml(step.label)}</strong><span>${escapeHtml(step.detail)}</span></div>
+          <div class="demo-step-meta"><span>${done ? "已完成" : "运行"}</span><span>0${index + 1}</span></div>
+        </button>`;
+      }).join("");
+      firstRun.hidden = true;
+      return;
+    }
+    const missingKeys = Object.values(status?.providers || {}).filter((provider) => !provider.keys).length;
+    firstRun.hidden = missingKeys === 0;
+  }
+
+  function setDemoResult(message, kind = "") {
+    const node = $("#demo-result");
+    node.textContent = message;
+    node.className = `demo-result${kind ? ` ${kind}` : ""}`;
+  }
+
+  function markDemoStep(stepId, complete = true) {
+    state.demoProgress[stepId] = complete ? "done" : "running";
+  }
+
+  async function runDemoStep(stepId, button) {
+    if (!state.demoInfo?.enabled) return;
+    const original = button.textContent;
+    button.disabled = true;
+    markDemoStep(stepId, false);
+    setDemoResult("正在执行真实网关链路…");
+    let message = "";
+    try {
+      if (stepId === "chat") {
+        const data = await api("/v1/chat/completions", {
+          method: "POST",
+          body: { model: "demo-chat", messages: [{ role: "user", content: "请用一句话介绍 polygate" }] },
+        });
+        state.demoRequestId = state.lastRequestId;
+        message = `统一请求成功\nProvider: ${state.lastProvider || "demo-backup"}\nRequest: ${state.lastRequestId}\n回答: ${data?.choices?.[0]?.message?.content || "—"}`;
+      } else if (stepId === "failover") {
+        const data = await api("/v1/chat/completions", {
+          method: "POST",
+          body: { model: "demo-failover", messages: [{ role: "user", content: "验证故障自动切换" }] },
+        });
+        state.demoRequestId = state.lastRequestId;
+        const detail = await api(`/v1/requests/${encodeURIComponent(state.lastRequestId)}`);
+        const group = detail?.logical_id
+          ? await api(`/v1/requests/groups/${encodeURIComponent(detail.logical_id)}`)
+          : null;
+        const attempts = group?.attempts || [];
+        message = `故障切换成功\n首选上游返回 503，网关最终由 ${state.lastProvider || "备份 Provider"} 完成。\n共 ${attempts.length || 2} 次上游尝试\n${attempts.map((item, index) => `${index + 1}. ${item.provider} → ${item.status_code || item.status} · ${formatLatency(item.latency_ms)}`).join("\n")}\n回答: ${data?.choices?.[0]?.message?.content || "—"}`;
+      } else if (stepId === "tools") {
+        const data = await api("/v1/chat/completions", {
+          method: "POST",
+          body: {
+            model: "demo-tools",
+            messages: [{ role: "user", content: "查询北京天气" }],
+            tools: [{
+              type: "function",
+              function: { name: "get_weather", description: "查询天气", parameters: { type: "object", properties: { city: { type: "string" } } } },
+            }],
+            tool_choice: "auto",
+          },
+        });
+        message = `能力路由生效\n请求要求 tools 能力，最终命中 ${state.lastProvider || "demo-tools"}。\nRequest: ${state.lastRequestId}\n回答: ${data?.choices?.[0]?.message?.content || "—"}`;
+      } else if (stepId === "replay") {
+        if (!state.demoRequestId) {
+          throw new Error("请先运行“发出第一个统一请求”");
+        }
+        const data = await api("/v1/replay-lab", {
+          method: "POST",
+          body: { request_id: state.demoRequestId, models: ["demo-replay-a", "demo-replay-b"], include_response: true },
+        });
+        const results = data?.results || [];
+        message = `多模型对比完成\n${results.map((item) => `${item.model}: ${item.status || item.status_code} · ${formatLatency(item.latency_ms)} · ${formatCost(item.cost)}`).join("\n")}`;
+      } else if (stepId === "budget") {
+        const name = `预算演示-${Date.now()}`;
+        const created = await api("/v1/client-keys", {
+          method: "POST",
+          body: {
+            name,
+            models: ["demo-chat"],
+            rpm: 0,
+            daily_calls: 0,
+            monthly_calls: 0,
+            monthly_budget: 0.00005,
+            expires_at: Math.floor(Date.now() / 1000) + 3600,
+            note: "十分钟体验自动创建",
+          },
+        });
+        let denied = null;
+        let accepted = 0;
+        try {
+          for (let index = 0; index < 5; index += 1) {
+            try {
+              await api("/v1/chat/completions", {
+                method: "POST",
+                key: created.key,
+                body: { model: "demo-chat", max_tokens: 16, messages: [{ role: "user", content: `预算检查 ${index + 1}` }] },
+              });
+              accepted += 1;
+            } catch (error) {
+              if (error.status === 403 || error.status === 429) {
+                denied = error;
+                break;
+              }
+              throw error;
+            }
+          }
+        } finally {
+          await safe(api(`/v1/client-keys/${encodeURIComponent(created.id)}`, { method: "DELETE" }));
+        }
+        if (!denied) throw new Error("预算演示未触发限制，请重置后重试");
+        message = `预算护栏成功拦截\n前 ${accepted} 次请求通过，随后返回 ${denied.status}。\n${problemText(denied)}\n临时虚拟 Key 已自动吊销。`;
+      }
+      markDemoStep(stepId, true);
+      await loadOverview();
+      setDemoResult(message, "success");
+    } catch (error) {
+      markDemoStep(stepId, false);
+      renderDemoGuide(state.demoInfo, state.status);
+      setDemoResult(problemText(error), "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = original || "运行";
+    }
+  }
+
   async function loadOverview() {
     setConnection("pending", "同步中");
-    const [statusResult, usageResult, historyResult, costsResult] = await Promise.all([
+    const [statusResult, usageResult, historyResult, costsResult, demoResult] = await Promise.all([
       safe(api("/v1/status")),
       safe(api("/v1/usage")),
       safe(api("/v1/usage/history?days=7")),
       safe(api("/v1/costs")),
+      safe(api("/v1/demo/status")),
     ]);
 
     const status = statusResult.data;
@@ -393,6 +574,7 @@
     const history = historyResult.data || [];
     const costs = costsResult.data;
     if (status) state.status = status;
+    renderDemoGuide(demoResult.data, status);
     const totals = totalsFromUsage(usage);
     const errorRate = totals.requests ? (totals.errors / totals.requests) * 100 : 0;
     const providerCount = Object.keys(status?.providers || {}).length;
@@ -475,7 +657,7 @@
     const status = result.data;
     if (configResult.ok) state.config = configResult.data;
     state.status = status;
-    $("#new-model").disabled = !state.config;
+    $("#new-model").disabled = !state.config || !canManage();
     const providers = Object.entries(status.providers || {});
     const models = status.models || [];
     const healthy = providers.filter(([, provider]) => provider.state === "closed" && provider.keys > 0).length;
@@ -511,7 +693,7 @@
         <td>${escapeHtml(model.kind || "chat")}</td>
         <td>${modelRoutesMarkup(model)}</td>
         <td>${capabilitiesMarkup([...new Set((model.routes || []).flatMap((route) => route.capabilities || []))])}</td>
-        <td><button class="row-action" type="button" data-model-action="edit" data-model-name="${escapeHtml(model.id)}">编辑</button></td>
+        <td>${canManage() ? `<button class="row-action" type="button" data-model-action="edit" data-model-name="${escapeHtml(model.id)}">编辑</button>` : ""}</td>
       </tr>`).join("");
   }
 
@@ -1009,6 +1191,142 @@
     }
   }
 
+  function renderAdminUsers() {
+    const rows = state.adminUsers;
+    $("#admin-user-count").textContent = rows.length ? `${rows.length} 个账号` : "尚无账号";
+    $("#admin-users-body").innerHTML = rows.length ? rows.map((user) => {
+      const self = user.id === state.identity?.user_id;
+      return `
+        <tr>
+          <td data-label="账号"><strong>${escapeHtml(user.username)}</strong>${self ? ' <span class="muted">当前</span>' : ""}</td>
+          <td data-label="显示名"><input class="field-input user-display" data-user-id="${escapeHtml(user.id)}" value="${escapeHtml(user.display_name || "")}" maxlength="120" autocomplete="off"></td>
+          <td data-label="角色">
+            <select class="user-role" data-user-id="${escapeHtml(user.id)}">
+              <option value="viewer"${user.role === "viewer" ? " selected" : ""}>只读</option>
+              <option value="operator"${user.role === "operator" ? " selected" : ""}>运维</option>
+              <option value="owner"${user.role === "owner" ? " selected" : ""}>所有者</option>
+            </select>
+          </td>
+          <td data-label="状态">${user.active ? stateMarkup("ok", "启用") : stateMarkup("error", "停用")}</td>
+          <td data-label="最后登录">${escapeHtml(user.last_login_at ? formatTimestamp(user.last_login_at) : "—")}</td>
+          <td data-label="操作"><div class="key-actions">
+            <button class="row-action" type="button" data-user-action="save" data-user-id="${escapeHtml(user.id)}">保存</button>
+            <button class="row-action" type="button" data-user-action="password" data-user-id="${escapeHtml(user.id)}">改密</button>
+            <button class="row-action ${user.active ? "danger" : ""}" type="button" data-user-action="toggle" data-user-id="${escapeHtml(user.id)}">${user.active ? "停用" : "启用"}</button>
+          </div></td>
+        </tr>`;
+    }).join("") : '<tr><td colspan="6" class="empty">尚未创建管理员</td></tr>';
+  }
+
+  function renderConfigHistory() {
+    const rows = state.configHistory;
+    $("#config-history-body").innerHTML = rows.length ? rows.map((version) => `
+      <tr>
+        <td data-label="时间">${escapeHtml(formatTimestamp(version.ts))}</td>
+        <td data-label="版本"><span class="mono" title="${escapeHtml(version.revision || "")}">#${escapeHtml(version.id)} · ${escapeHtml(String(version.revision || "").slice(0, 8))}</span></td>
+        <td data-label="操作者">${escapeHtml(version.actor)}</td>
+        <td data-label="动作">${escapeHtml(version.action)}</td>
+        <td data-label="说明">${escapeHtml(version.note || "—")}</td>
+        <td data-label="操作">${canManage() ? `<button class="row-action" type="button" data-rollback-version="${escapeHtml(version.id)}">回滚</button>` : ""}</td>
+      </tr>`).join("") : '<tr><td colspan="6" class="empty">暂无配置版本</td></tr>';
+  }
+
+  function renderAuditEvents() {
+    const rows = state.auditEvents;
+    $("#audit-count").textContent = `${rows.length} 条事件`;
+    $("#audit-body").innerHTML = rows.length ? rows.map((event) => `
+      <tr>
+        <td data-label="时间">${escapeHtml(formatTimestamp(event.ts))}</td>
+        <td data-label="操作者">${escapeHtml(event.actor)}</td>
+        <td data-label="角色">${escapeHtml(roleLabel(event.role))}</td>
+        <td data-label="动作"><span class="mono">${escapeHtml(event.action)}</span></td>
+        <td data-label="资源" title="${escapeHtml(JSON.stringify(event.detail || {}))}">${escapeHtml(event.resource || "—")}</td>
+        <td data-label="结果">${stateMarkup(event.outcome === "ok" ? "ok" : "error", event.outcome || "—")}</td>
+      </tr>`).join("") : '<tr><td colspan="6" class="empty">暂无审计事件</td></tr>';
+  }
+
+  async function loadGovernance() {
+    setConnection("pending", "同步中");
+    await resolveIdentity({ openOnFailure: true });
+    const historyResult = await safe(api("/v1/config/history?limit=50"));
+    if (historyResult.ok) {
+      state.configHistory = historyResult.data || [];
+    } else {
+      state.configHistory = [];
+      setFormMessage("#governance-message", problemText(historyResult.error), "error");
+    }
+    renderConfigHistory();
+
+    if (canManage()) {
+      const [usersResult, auditResult] = await Promise.all([
+        safe(api("/v1/admin/users", { silentAuth: true })),
+        safe(api("/v1/audit?limit=100", { silentAuth: true })),
+      ]);
+      if (usersResult.ok) state.adminUsers = usersResult.data || [];
+      if (auditResult.ok) state.auditEvents = auditResult.data?.items || [];
+      renderAdminUsers();
+      renderAuditEvents();
+    } else {
+      state.adminUsers = [];
+      state.auditEvents = [];
+    }
+    state.uiState.governance = {
+      role: state.identity?.role || "",
+      users: state.adminUsers.length,
+      versions: state.configHistory.length,
+      audit_events: state.auditEvents.length,
+    };
+    return historyResult.ok;
+  }
+
+  async function createAdminUser(event) {
+    event.preventDefault();
+    const payload = {
+      username: $("#admin-user-name").value.trim(),
+      display_name: $("#admin-user-display").value.trim(),
+      password: $("#admin-user-password").value,
+      role: $("#admin-user-role").value,
+    };
+    const button = $("#admin-user-form button[type=submit]");
+    button.disabled = true;
+    setFormMessage("#admin-user-message", "创建中");
+    try {
+      await api("/v1/admin/users", { method: "POST", body: payload });
+      $("#admin-user-form").reset();
+      $("#admin-user-role").value = "operator";
+      setFormMessage("#admin-user-message", "账号已创建", "success");
+      await loadGovernance();
+    } catch (error) {
+      setFormMessage("#admin-user-message", problemText(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function patchAdminUser(userId, patch, successMessage = "已更新") {
+    setFormMessage("#admin-user-message", "保存中");
+    try {
+      await api(`/v1/admin/users/${encodeURIComponent(userId)}`, { method: "PATCH", body: patch });
+      setFormMessage("#admin-user-message", successMessage, "success");
+      await loadGovernance();
+    } catch (error) {
+      setFormMessage("#admin-user-message", problemText(error), "error");
+      await loadGovernance();
+    }
+  }
+
+  async function rollbackConfigVersion(versionId) {
+    if (!window.confirm(`回滚到配置版本 #${versionId}？当前配置会先保留为历史版本。`)) return;
+    try {
+      await api("/v1/config/rollback", { method: "POST", body: { version_id: Number(versionId) } });
+      resetDataViews();
+      setFormMessage("#governance-message", `已回滚到版本 #${versionId}`, "success");
+      await loadPage("governance", true);
+    } catch (error) {
+      setFormMessage("#governance-message", problemText(error), "error");
+    }
+  }
+
   async function loadSettings() {
     setConnection("pending", "同步中");
     const result = await safe(api("/v1/config"));
@@ -1024,10 +1342,10 @@
       return `
         <tr>
           <td data-label="Provider"><strong>${escapeHtml(name)}</strong></td>
-          <td data-label="Base URL"><label><span class="sr-only">${escapeHtml(name)} Base URL</span><input class="field-input config-url" data-provider="${escapeHtml(name)}" type="url" value="${escapeHtml(provider.base_url || "")}" autocomplete="off" spellcheck="false"></label></td>
-          <td data-label="API Key"><label><span class="sr-only">${escapeHtml(name)} API Key</span><input class="field-input config-key" data-provider="${escapeHtml(name)}" type="password" placeholder="${escapeHtml(placeholder)}" autocomplete="new-password"></label></td>
+          <td data-label="Base URL"><label><span class="sr-only">${escapeHtml(name)} Base URL</span><input class="field-input config-url" data-provider="${escapeHtml(name)}" type="url" value="${escapeHtml(provider.base_url || "")}" autocomplete="off" spellcheck="false"${canManage() ? "" : " disabled"}></label></td>
+          <td data-label="API Key"><label><span class="sr-only">${escapeHtml(name)} API Key</span><input class="field-input config-key" data-provider="${escapeHtml(name)}" type="password" placeholder="${escapeHtml(placeholder)}" autocomplete="new-password"${canManage() ? "" : " disabled"}></label></td>
           <td data-label="状态"><span data-provider-status>${provider.has_key ? stateMarkup("ok", "已设置") : stateMarkup("warn", "缺少密钥")}</span></td>
-          <td data-label="操作"><button class="row-action" type="button" data-provider-test="${escapeHtml(name)}">测试</button></td>
+          <td data-label="操作">${canOperate() ? `<button class="row-action" type="button" data-provider-test="${escapeHtml(name)}">测试</button>` : ""}</td>
         </tr>`;
     }).join("") : '<tr><td colspan="5" class="empty">暂无 Provider</td></tr>';
     const budget = config.budget || {};
@@ -1039,8 +1357,9 @@
       state.clientKeys = keysResult.data || [];
       renderClientKeys();
     } else {
-      $("#client-keys-body").innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(problemText(keysResult.error))}</td></tr>`;
+      $("#client-keys-body").innerHTML = `<tr><td colspan="7" class="empty">${escapeHtml(problemText(keysResult.error))}</td></tr>`;
     }
+    $$("#budget-form input").forEach((input) => { input.disabled = !canManage(); });
     state.uiState.settings = {
       providers: providers.length,
       client_keys: state.clientKeys.length,
@@ -1125,7 +1444,7 @@
       const status = key.revoked_at
         ? stateMarkup("error", "已吊销")
         : key.expired ? stateMarkup("error", "已过期") : stateMarkup("ok", "有效");
-      const actions = key.revoked_at ? "" : `
+      const actions = !canManage() || key.revoked_at ? "" : `
         <div class="key-actions">
           <button class="row-action" type="button" data-key-action="edit" data-key-id="${escapeHtml(key.id)}">编辑</button>
           <button class="row-action" type="button" data-key-action="rotate" data-key-id="${escapeHtml(key.id)}">轮换</button>
@@ -1134,13 +1453,14 @@
       return `
         <tr>
           <td data-label="名称"><strong>${escapeHtml(key.name)}</strong></td>
+          <td data-label="工作区 / 部门"><span>${escapeHtml(key.workspace || "default")}</span><span class="muted"> · ${escapeHtml(key.department || "未分组")}</span></td>
           <td data-label="Key"><span class="mono key-prefix">${escapeHtml(key.key_prefix || "—")}</span></td>
           <td data-label="限制"><span class="key-limit">${escapeHtml(clientKeyLimits(key))}</span></td>
           <td data-label="最后使用">${escapeHtml(key.last_used_at ? formatTimestamp(key.last_used_at) : "—")}</td>
           <td data-label="状态">${status}</td>
           <td data-label="操作">${actions}</td>
         </tr>`;
-    }).join("") : '<tr><td colspan="6" class="empty">暂无虚拟 Key</td></tr>';
+    }).join("") : '<tr><td colspan="7" class="empty">暂无虚拟 Key</td></tr>';
   }
 
   function openClientKeyDialog(keyId = "") {
@@ -1148,6 +1468,8 @@
     state.editingClientKeyId = key?.id || "";
     $("#client-key-dialog-title").textContent = key ? "编辑 Key" : "新建 Key";
     $("#client-key-name").value = key?.name || "";
+    $("#client-key-workspace").value = key?.workspace || "default";
+    $("#client-key-department").value = key?.department || "";
     $("#client-key-models").value = (key?.models || []).join(", ");
     $("#client-key-rpm").value = key?.rpm || 0;
     $("#client-key-daily").value = key?.daily_calls || 0;
@@ -1166,6 +1488,8 @@
     const expiry = $("#client-key-expires").value;
     const payload = {
       name: $("#client-key-name").value.trim(),
+      workspace: $("#client-key-workspace").value.trim() || "default",
+      department: $("#client-key-department").value.trim(),
       models: splitModels($("#client-key-models").value),
       rpm: Number($("#client-key-rpm").value || 0),
       daily_calls: Number($("#client-key-daily").value || 0),
@@ -1338,41 +1662,160 @@
     }
   }
 
-  function openKeyDialog(message = "") {
-    const dialog = $("#key-dialog");
-    const input = $("#admin-key");
-    input.value = "";
-    input.placeholder = localStorage.getItem("polygate_key") ? "已保存" : "change-me";
-    setFormMessage("#key-message", message, message ? "error" : "");
-    if (!dialog.open) dialog.showModal();
-    input.focus();
+  async function resetDemo() {
+    if (!state.demoInfo?.enabled) return;
+    try {
+      await api("/v1/demo/reset", { method: "POST" });
+      state.demoProgress = {};
+      state.demoRequestId = "";
+      state.lastRequestId = "";
+      await loadOverview();
+      setDemoResult("演示数据已重置。可以重新完成五个体验任务。", "success");
+    } catch (error) {
+      setDemoResult(problemText(error), "error");
+    }
   }
 
-  function saveKey(event) {
+  async function copyDemoCommand() {
+    try {
+      await navigator.clipboard.writeText("python run.py --demo");
+      showToast("命令已复制");
+    } catch {
+      showToast("复制失败");
+    }
+  }
+
+  function roleLabel(role) {
+    return ({ viewer: "只读", operator: "运维", owner: "所有者" })[role] || role || "未知";
+  }
+
+  function applyIdentity(identity) {
+    state.identity = identity || null;
+    document.body.dataset.role = identity?.role || "anonymous";
+    const permissions = identity?.permissions || {};
+    $("#identity-actor").textContent = identity?.display_name
+      ? `${identity.display_name} · ${identity.actor}`
+      : identity?.actor || "未登录";
+    $("#identity-role").textContent = roleLabel(identity?.role);
+    const method = ({ session: "账号会话", key: "管理密钥", open: "本地开放模式", anonymous: "匿名" })[identity?.method] || "—";
+    $("#identity-login-method").textContent = method;
+    $("#identity-method").textContent = method;
+    $("#identity-permissions").textContent = permissions.manage
+      ? "查看 · 运维 · 配置与账号管理"
+      : permissions.operate ? "查看 · 运维操作" : "只读";
+    $$('[data-manage-only]').forEach((node) => { node.hidden = !permissions.manage; });
+    $$('[data-operate-only]').forEach((node) => { node.hidden = !permissions.operate; });
+    const resetDemo = $("#reset-demo");
+    if (resetDemo) resetDemo.disabled = !permissions.operate;
+    ["#compat-form", "#replay-form"].forEach((selector) => {
+      $$(selector + " input, " + selector + " select, " + selector + " button").forEach((control) => {
+        control.disabled = !permissions.operate;
+      });
+    });
+  }
+
+  async function resolveIdentity({ openOnFailure = false } = {}) {
+    const result = await safe(api("/v1/admin/me", { silentAuth: true }));
+    if (result.ok) {
+      applyIdentity(result.data);
+      return result.data;
+    }
+    applyIdentity(null);
+    if (openOnFailure) openKeyDialog("请使用账号登录或填入管理密钥");
+    return null;
+  }
+
+  function openKeyDialog(message = "") {
+    const dialog = $("#key-dialog");
+    $("#admin-key").value = "";
+    $("#admin-key").placeholder = localStorage.getItem("polygate_key") ? "已保存，重新输入可替换" : "可选";
+    setFormMessage("#login-message", message, message ? "error" : "");
+    setFormMessage("#key-message", "", "");
+    if (!dialog.open) dialog.showModal();
+    ($("#admin-username").value ? $("#admin-password") : $("#admin-username")).focus();
+  }
+
+  async function loginAdmin(event) {
+    event.preventDefault();
+    const username = $("#admin-username").value.trim();
+    const password = $("#admin-password").value;
+    if (!username || !password) return;
+    const button = $("#login-form button[type=submit]");
+    button.disabled = true;
+    setFormMessage("#login-message", "登录中");
+    try {
+      await api("/v1/admin/login", {
+        method: "POST",
+        key: "",
+        silentAuth: true,
+        body: { username, password },
+      });
+      localStorage.removeItem("polygate_key");
+      state.key = "";
+      $("#admin-password").value = "";
+      $("#key-dialog").close();
+      await resolveIdentity();
+      resetDataViews();
+      showToast(`已登录为 ${roleLabel(state.identity?.role)}`);
+      await loadPage(state.page, true);
+    } catch (error) {
+      setFormMessage("#login-message", problemText(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function logoutAdmin() {
+    try {
+      await safe(api("/v1/admin/logout", { method: "POST" }));
+      applyIdentity(null);
+      resetDataViews();
+      openKeyDialog("已退出登录");
+    } catch (error) {
+      setFormMessage("#governance-message", problemText(error), "error");
+    }
+  }
+
+  async function saveKey(event) {
     event.preventDefault();
     const value = $("#admin-key").value.trim();
     if (!value) return;
-    localStorage.setItem("polygate_key", value);
-    state.key = value;
-    $("#key-dialog").close();
-    showToast("密钥已保存");
-    state.uiState = {};
-    state.status = null;
-    state.config = null;
-    loadPage(state.page, true);
+    setFormMessage("#key-message", "验证中");
+    // A Cookie session takes precedence. End it before switching to the
+    // compatibility admin key so the entered credential is the one verified.
+    await safe(api("/v1/admin/logout", { method: "POST" }));
+    try {
+      const identity = await api("/v1/admin/me", { key: value, silentAuth: true });
+      localStorage.setItem("polygate_key", value);
+      state.key = value;
+      applyIdentity(identity);
+      $("#key-dialog").close();
+      showToast("管理密钥已验证并保存");
+      resetDataViews();
+      await loadPage(state.page, true);
+    } catch (error) {
+      setFormMessage("#key-message", problemText(error), "error");
+    }
   }
 
-  function clearKey() {
+  async function clearKey() {
     localStorage.removeItem("polygate_key");
-    state.key = "change-me";
+    state.key = "";
     $("#admin-key").value = "";
-    $("#admin-key").placeholder = "change-me";
-    $("#key-dialog").close();
+    $("#admin-key").placeholder = "可选";
+    showToast("已清除浏览器保存的管理密钥");
+    await resolveIdentity({ openOnFailure: true });
+    resetDataViews();
+    await loadPage(state.page, true);
+  }
+
+  function resetDataViews() {
     state.uiState = {};
     state.status = null;
     state.config = null;
-    showToast("已恢复默认密钥");
-    loadPage(state.page, true);
+    state.adminUsers = [];
+    state.configHistory = [];
+    state.auditEvents = [];
   }
 
   function closeNearestDialog(button) {
@@ -1439,7 +1882,9 @@
       if (state.validatedModelSignature) resetModelValidation();
     });
     $("#budget-form").addEventListener("submit", saveBudget);
+    $("#login-form").addEventListener("submit", loginAdmin);
     $("#key-form").addEventListener("submit", saveKey);
+    $("#admin-user-form").addEventListener("submit", createAdminUser);
     $("#save-providers").addEventListener("click", saveProviders);
     $("#reset-config").addEventListener("click", resetConfiguration);
     $("#new-client-key").addEventListener("click", () => openClientKeyDialog());
@@ -1479,6 +1924,39 @@
       if (providerTest) testProvider(providerTest.dataset.providerTest, providerTest);
       const compatApply = event.target.closest("[data-compat-apply]");
       if (compatApply) applyCompatibility(compatApply);
+      const demoStep = event.target.closest("[data-demo-step]");
+      if (demoStep) runDemoStep(demoStep.dataset.demoStep, demoStep);
+      const userAction = event.target.closest("[data-user-action]");
+      if (userAction) {
+        const user = state.adminUsers.find((item) => item.id === userAction.dataset.userId);
+        if (user) {
+          if (userAction.dataset.userAction === "save") {
+            const row = userAction.closest("tr");
+            patchAdminUser(user.id, {
+              display_name: row.querySelector(".user-display").value.trim(),
+              role: row.querySelector(".user-role").value,
+            }, "账号设置已保存");
+          }
+          if (userAction.dataset.userAction === "password") {
+            const password = window.prompt(`为 ${user.username} 设置新密码（至少 10 个字符）`);
+            if (password) {
+              if (password.length < 10) {
+                setFormMessage("#admin-user-message", "密码至少需要 10 个字符", "error");
+              } else {
+                patchAdminUser(user.id, { password }, "密码已更新，原有会话已失效");
+              }
+            }
+          }
+          if (userAction.dataset.userAction === "toggle") {
+            const next = !user.active;
+            if (window.confirm(`${next ? "启用" : "停用"} ${user.username}？`)) {
+              patchAdminUser(user.id, { active: next }, next ? "账号已启用" : "账号已停用");
+            }
+          }
+        }
+      }
+      const rollback = event.target.closest("[data-rollback-version]");
+      if (rollback) rollbackConfigVersion(rollback.dataset.rollbackVersion);
       const action = event.target.closest("[data-action]");
       if (!action) return;
       if (action.dataset.action === "skip-main") {
@@ -1488,9 +1966,12 @@
       if (action.dataset.action === "open-nav") setNavOpen(true);
       if (action.dataset.action === "close-nav") setNavOpen(false, { restoreFocus: true });
       if (action.dataset.action === "open-key") openKeyDialog();
+      if (action.dataset.action === "logout") logoutAdmin();
       if (action.dataset.action === "clear-key") clearKey();
       if (action.dataset.action === "copy-request-id") copyRequestId();
       if (action.dataset.action === "copy-client-secret") copyClientSecret();
+      if (action.dataset.action === "copy-demo-command") copyDemoCommand();
+      if (action.dataset.action === "reset-demo") resetDemo();
       if (action.dataset.action === "use-in-diagnostics") useInDiagnostics();
       if (action.dataset.action === "close-dialog") closeNearestDialog(action);
     });
@@ -1527,8 +2008,9 @@
     }, 20000);
   }
 
-  function init() {
+  async function init() {
     bindEvents();
+    await resolveIdentity({ openOnFailure: true });
     applyPage(routeFromHash());
     startRefreshTimer();
   }

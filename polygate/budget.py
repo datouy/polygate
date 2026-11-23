@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass
 
 from .db import BatchWriter
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS budget_periods (
@@ -100,6 +101,12 @@ class BudgetLedger:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        ensure_schema_version(
+            self._conn,
+            "budget",
+            SCHEMA_VERSIONS["budget"],
+            "cross-process budget reservations and leases",
+        )
 
     def _flush_pending(self) -> None:
         if self._writer is not None:

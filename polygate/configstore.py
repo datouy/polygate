@@ -11,27 +11,47 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
+
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS config_overrides (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS config_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    revision TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    data TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_config_history_ts ON config_history(ts);
 """
 
 
 class ConfigStore:
     """配置覆盖的持久化。db_path 为空时退化为进程内存。"""
 
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, *, history_limit: int = 200):
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._memory: dict = {}
+        self._history_limit = max(20, int(history_limit))
         if db_path:
             self._conn = sqlite3.connect(db_path, check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+            ensure_schema_version(
+                self._conn,
+                "config",
+                SCHEMA_VERSIONS["config"],
+                "configuration overrides and rollback history",
+            )
 
     def load(self) -> dict:
         with self._lock:
@@ -88,6 +108,81 @@ class ConfigStore:
 
     def revision(self) -> str:
         return self._revision_of(self.load())
+
+    def record_version(self, revision: str, actor: str, action: str, data: dict, note: str = "") -> int:
+        with self._lock:
+            if self._conn is None:
+                return 0
+            previous = self._conn.execute(
+                "SELECT id,revision,action FROM config_history ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if previous and previous[1] == revision and previous[2] == action:
+                return int(previous[0])
+            cursor = self._conn.execute(
+                "INSERT INTO config_history(ts,revision,actor,action,data,note) VALUES(?,?,?,?,?,?)",
+                (time.time(), revision, actor or "unknown", action, json.dumps(data, ensure_ascii=False), note),
+            )
+            version_id = int(cursor.lastrowid)
+            if version_id > self._history_limit:
+                self._conn.execute(
+                    "DELETE FROM config_history WHERE id<=?",
+                    (version_id - self._history_limit,),
+                )
+            self._conn.commit()
+            return version_id
+
+    def history(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            if self._conn is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT id,ts,revision,actor,action,note FROM config_history ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [
+            {"id": r[0], "ts": r[1], "revision": r[2], "actor": r[3], "action": r[4], "note": r[5]}
+            for r in rows
+        ]
+
+    def get_version(self, version_id: int) -> dict | None:
+        with self._lock:
+            if self._conn is None:
+                return None
+            row = self._conn.execute(
+                "SELECT id,ts,revision,actor,action,note,data FROM config_history WHERE id=?",
+                (int(version_id),),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[6]) or {}
+        except Exception:
+            data = {}
+        return {
+            "id": row[0], "ts": row[1], "revision": row[2], "actor": row[3],
+            "action": row[4], "note": row[5], "data": data,
+        }
+
+    def version_data(self, limit: int | None = None) -> list[dict]:
+        """Return retained version payloads, newest first, for secret retention."""
+        with self._lock:
+            if self._conn is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT id,revision,actor,action,note,data FROM config_history ORDER BY id DESC LIMIT ?",
+                (int(limit or self._history_limit),),
+            ).fetchall()
+        result: list[dict] = []
+        for row in rows:
+            try:
+                data = json.loads(row[5]) or {}
+            except Exception:
+                data = {}
+            result.append({
+                "id": row[0], "revision": row[1], "actor": row[2],
+                "action": row[3], "note": row[4], "data": data,
+            })
+        return result
 
     def close(self) -> None:
         with self._lock:

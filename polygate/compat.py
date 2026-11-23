@@ -8,6 +8,7 @@ import threading
 import time
 
 from .db import BatchWriter
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS compatibility_results (
@@ -47,6 +48,12 @@ class CompatibilityStore:
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._conn.executescript(_SCHEMA)
                 self._conn.commit()
+            ensure_schema_version(
+                self._conn,
+                "compatibility",
+                SCHEMA_VERSIONS["compatibility"],
+                "provider compatibility probe results",
+            )
 
     def record(
         self,

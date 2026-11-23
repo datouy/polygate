@@ -7,6 +7,7 @@ import threading
 import time
 
 from .db import BatchWriter
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS costs (
@@ -50,6 +51,12 @@ class CostTracker:
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
         self._migrate()
+        ensure_schema_version(
+            self._conn,
+            "cost",
+            SCHEMA_VERSIONS["cost"],
+            "cost records with client attribution",
+        )
 
     def _migrate(self) -> None:
         """为旧库补齐 client 列。"""
@@ -63,9 +70,12 @@ class CostTracker:
                 pass
             self._conn.commit()
 
-    def add(self, key_label: str, model: str, prompt: int, completion: int, cost: float, client: str = "") -> None:
+    def add(
+        self, key_label: str, model: str, prompt: int, completion: int, cost: float,
+        client: str = "", *, ts: float | None = None,
+    ) -> None:
         sql = "INSERT INTO costs(ts,key_label,model,prompt_tokens,completion_tokens,cost,client) VALUES(?,?,?,?,?,?,?)"
-        params = (time.time(), key_label, model, int(prompt), int(completion), float(cost), client or "")
+        params = (float(ts if ts is not None else time.time()), key_label, model, int(prompt), int(completion), float(cost), client or "")
         if self._writer is not None:
             self._writer.enqueue(sql, params)
             return

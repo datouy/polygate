@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .clients import ClientPolicy
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _KEY_PREFIX = "pg_"
 
@@ -52,6 +53,8 @@ class ManagedClientKey:
     last_used_at: float | None
     revoked_at: float | None
     rotated_at: float | None
+    workspace: str = "default"
+    department: str = ""
 
     def policy(self) -> ClientPolicy:
         return ClientPolicy(
@@ -84,6 +87,8 @@ class ManagedClientKey:
             "last_used_at": self.last_used_at,
             "revoked_at": self.revoked_at,
             "rotated_at": self.rotated_at,
+            "workspace": self.workspace,
+            "department": self.department,
             "expired": bool(self.expires_at and self.expires_at <= time.time()),
             "active": not self.revoked_at and not (self.expires_at and self.expires_at <= time.time()),
         }
@@ -106,11 +111,13 @@ CREATE TABLE IF NOT EXISTS client_keys (
     created_at REAL NOT NULL,
     last_used_at REAL,
     revoked_at REAL,
-    rotated_at REAL
+    rotated_at REAL,
+    workspace TEXT NOT NULL DEFAULT 'default',
+    department TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_client_keys_active ON client_keys(revoked_at, expires_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_client_keys_name_active
-    ON client_keys(name) WHERE revoked_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_client_keys_workspace_name_active
+    ON client_keys(workspace,name) WHERE revoked_at IS NULL;
 """
 
 
@@ -127,7 +134,26 @@ class VirtualKeyStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
+            cols = {row[1] for row in self._conn.execute("PRAGMA table_info(client_keys)")}
+            if "workspace" not in cols:
+                self._conn.execute("ALTER TABLE client_keys ADD COLUMN workspace TEXT NOT NULL DEFAULT 'default'")
+            if "department" not in cols:
+                self._conn.execute("ALTER TABLE client_keys ADD COLUMN department TEXT NOT NULL DEFAULT ''")
+            # Older databases enforced name uniqueness across every workspace.
+            # Replace that index so the same logical team name may exist in
+            # separate workspaces while names remain unique inside one.
+            self._conn.execute("DROP INDEX IF EXISTS idx_client_keys_name_active")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_client_keys_workspace_name_active "
+                "ON client_keys(workspace,name) WHERE revoked_at IS NULL"
+            )
             self._conn.commit()
+            ensure_schema_version(
+                self._conn,
+                "virtual_keys",
+                SCHEMA_VERSIONS["virtual_keys"],
+                "virtual key lifecycle, scope and quotas",
+            )
 
     @staticmethod
     def _row(row: tuple[Any, ...]) -> ManagedClientKey:
@@ -152,12 +178,14 @@ class VirtualKeyStore:
             last_used_at=float(row[13]) if row[13] is not None else None,
             revoked_at=float(row[14]) if row[14] is not None else None,
             rotated_at=float(row[15]) if row[15] is not None else None,
+            workspace=str(row[16] or "default"),
+            department=str(row[17] or ""),
         )
 
     _SELECT = (
         "SELECT id,key_hash,key_prefix,name,models_json,rpm,rpm_burst,daily_calls,"
         "monthly_calls,monthly_budget,expires_at,note,created_at,last_used_at,"
-        "revoked_at,rotated_at FROM client_keys"
+        "revoked_at,rotated_at,workspace,department FROM client_keys"
     )
 
     def _fetch(self, where: str = "", params: tuple[Any, ...] = ()) -> list[ManagedClientKey]:
@@ -173,7 +201,7 @@ class VirtualKeyStore:
             return [self._row(tuple(item[k] for k in (
                 "id", "key_hash", "key_prefix", "name", "models_json", "rpm", "rpm_burst",
                 "daily_calls", "monthly_calls", "monthly_budget", "expires_at", "note",
-                "created_at", "last_used_at", "revoked_at", "rotated_at",
+                "created_at", "last_used_at", "revoked_at", "rotated_at", "workspace", "department",
             ))) for item in rows]
         with self._lock:
             return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
@@ -206,6 +234,8 @@ class VirtualKeyStore:
         monthly_budget: float,
         expires_at: float | None,
         note: str,
+        workspace: str,
+        department: str,
     ) -> tuple[Any, ...]:
         now = time.time()
         return (
@@ -213,21 +243,29 @@ class VirtualKeyStore:
             json.dumps([str(v).strip() for v in models if str(v).strip()], ensure_ascii=False),
             float(rpm), float(rpm_burst), int(daily_calls), int(monthly_calls), float(monthly_budget),
             expires_at, str(note or ""), now, None, None, None,
+            str(workspace or "default").strip() or "default", str(department or "").strip(),
         )
 
     def _insert(self, values: tuple[Any, ...]) -> ManagedClientKey:
         names = (
             "id", "key_hash", "key_prefix", "name", "models_json", "rpm", "rpm_burst",
             "daily_calls", "monthly_calls", "monthly_budget", "expires_at", "note",
-            "created_at", "last_used_at", "revoked_at", "rotated_at",
+            "created_at", "last_used_at", "revoked_at", "rotated_at", "workspace", "department",
         )
         item = dict(zip(names, values, strict=True))
         if self._conn is None:
             with self._lock:
                 if any(v["key_hash"] == item["key_hash"] for v in self._memory.values()):
                     raise ValueError("key already exists")
-                if any(v["name"] == item["name"] and v["revoked_at"] is None for v in self._memory.values()):
-                    raise ValueError(f"client key name already exists: {item['name']}")
+                if any(
+                    v["workspace"] == item["workspace"]
+                    and v["name"] == item["name"]
+                    and v["revoked_at"] is None
+                    for v in self._memory.values()
+                ):
+                    raise ValueError(
+                        f"client key name already exists in workspace '{item['workspace']}': {item['name']}"
+                    )
                 self._memory[item["id"]] = item
         else:
             try:
@@ -238,6 +276,7 @@ class VirtualKeyStore:
                     )
                     self._conn.commit()
             except sqlite3.IntegrityError as exc:
+                self._conn.rollback()
                 raise ValueError(str(exc)) from None
         result = self.get(item["id"])
         if result is None:
@@ -256,6 +295,8 @@ class VirtualKeyStore:
         monthly_budget: float = 0,
         expires_at: float | None = None,
         note: str = "",
+        workspace: str = "default",
+        department: str = "",
         raw_key: str | None = None,
     ) -> tuple[ManagedClientKey, str]:
         secret = str(raw_key or new_client_key())
@@ -271,6 +312,8 @@ class VirtualKeyStore:
             monthly_budget=monthly_budget,
             expires_at=expires_at,
             note=note,
+            workspace=workspace,
+            department=department,
         ))
         return record, secret
 
@@ -283,7 +326,12 @@ class VirtualKeyStore:
             if not raw or self.get_by_hash(hash_client_key(raw)) is not None:
                 continue
             name = str(item.get("name") or f"legacy-{index + 1}").strip()
-            if any(row.name == name and row.revoked_at is None for row in self.list(False)):
+            workspace = str(item.get("workspace") or "default").strip() or "default"
+            department = str(item.get("department") or "").strip()
+            if any(
+                row.workspace == workspace and row.name == name and row.revoked_at is None
+                for row in self.list(False)
+            ):
                 name = f"{name}-{index + 1}"
             try:
                 self.create(
@@ -295,6 +343,8 @@ class VirtualKeyStore:
                     monthly_calls=int(item.get("monthly_calls") or 0),
                     monthly_budget=float(item.get("monthly_budget") or 0),
                     note="Imported from legacy client_keys",
+                    workspace=workspace,
+                    department=department,
                     raw_key=raw,
                 )
             except (TypeError, ValueError):
@@ -309,7 +359,7 @@ class VirtualKeyStore:
         fields: dict[str, Any] = {}
         for key in (
             "name", "models", "rpm", "rpm_burst", "daily_calls", "monthly_calls",
-            "monthly_budget", "expires_at", "note",
+            "monthly_budget", "expires_at", "note", "workspace", "department",
         ):
             if key in patch:
                 fields[key] = patch[key]
@@ -334,6 +384,10 @@ class VirtualKeyStore:
             fields["expires_at"] = float(fields["expires_at"])
         if "note" in fields:
             fields["note"] = str(fields["note"] or "")
+        if "workspace" in fields:
+            fields["workspace"] = str(fields["workspace"] or "").strip() or "default"
+        if "department" in fields:
+            fields["department"] = str(fields["department"] or "").strip()
 
         assignments = ",".join(f"{name}=?" for name in fields)
         params = tuple(fields.values()) + (str(key_id),)
@@ -344,10 +398,16 @@ class VirtualKeyStore:
                     raise KeyError(key_id)
                 candidate = {**item, **fields}
                 if any(
-                    v["id"] != candidate["id"] and v["name"] == candidate["name"] and v["revoked_at"] is None
+                    v["id"] != candidate["id"]
+                    and v["workspace"] == candidate["workspace"]
+                    and v["name"] == candidate["name"]
+                    and v["revoked_at"] is None
                     for v in self._memory.values()
                 ):
-                    raise ValueError(f"client key name already exists: {candidate['name']}")
+                    raise ValueError(
+                        f"client key name already exists in workspace '{candidate['workspace']}': "
+                        f"{candidate['name']}"
+                    )
                 self._memory[str(key_id)] = candidate
         else:
             try:
@@ -355,6 +415,7 @@ class VirtualKeyStore:
                     self._conn.execute(f"UPDATE client_keys SET {assignments} WHERE id=?", params)
                     self._conn.commit()
             except sqlite3.IntegrityError as exc:
+                self._conn.rollback()
                 raise ValueError(str(exc)) from None
         result = self.get(key_id)
         if result is None:

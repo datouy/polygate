@@ -49,7 +49,8 @@ health:
   failure_threshold: 3  # 连续失败 N 次后熔断
   cooldown: 60          # 熔断后冷却多久进入半开探测（秒）
 
-# Redis 分布式限流（可选）：配置后限流状态在多个网关进程间共享
+# Redis 分布式限流与日/月配额（可选）：多个网关进程共享原子计数。
+# Redis 故障时日/月配额回退到本地/SQLite 检查；可用性优先，不会把全部流量拒绝。
 # 不配置则使用进程内存限流
 # redis:
 #   url: redis://127.0.0.1:6379/0
@@ -89,6 +90,10 @@ providers:
   openai:
     base_url: https://api.openai.com/v1
     api_key: ${OPENAI_API_KEY}
+
+  cohere:
+    base_url: https://api.cohere.com/v2
+    api_key: ${COHERE_API_KEY}
 
 models:
   - name: deepseek-chat
@@ -144,3 +149,33 @@ models:
     kind: audio
     providers:
       - { provider: qwen, model: qwen-audio-asr }
+
+  # Responses API（非流式与 SSE 事件流均透传）
+  - name: gpt-responses
+    kind: responses
+    providers:
+      - { provider: openai, model: gpt-4.1-mini }
+
+  # 图像生成（JSON 响应透传，支持 url/b64_json 等上游格式）
+  - name: gpt-image
+    kind: images
+    providers:
+      - { provider: openai, model: gpt-image-1 }
+
+  # 文本转语音（二进制音频透传，不按 JSON 解析）
+  - name: gpt-speech
+    kind: speech
+    providers:
+      - { provider: openai, model: gpt-4o-mini-tts }
+
+  # 语音翻译（multipart 上传）
+  - name: whisper-translation
+    kind: translation
+    providers:
+      - { provider: openai, model: whisper-1 }
+
+  # Rerank 使用 Cohere v2 /rerank；其他厂商可按实际 base_url 调整
+  - name: rerank-v1
+    kind: rerank
+    providers:
+      - { provider: cohere, model: rerank-v3.5 }

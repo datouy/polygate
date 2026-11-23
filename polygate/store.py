@@ -7,6 +7,7 @@ import threading
 import time
 
 from .db import BatchWriter
+from .schema import SCHEMA_VERSIONS, ensure_schema_version
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -38,6 +39,12 @@ class UsageStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+        ensure_schema_version(
+            self._conn,
+            "usage",
+            SCHEMA_VERSIONS["usage"],
+            "calls usage table",
+        )
 
     def record(
         self,
@@ -47,12 +54,14 @@ class UsageStore:
         prompt: int = 0,
         completion: int = 0,
         latency_ms: float = 0.0,
+        *,
+        ts: float | None = None,
     ) -> None:
         sql = (
             "INSERT INTO calls(ts,model,provider,status,prompt_tokens,completion_tokens,latency_ms) "
             "VALUES(?,?,?,?,?,?,?)"
         )
-        params = (time.time(), model, provider, status, int(prompt), int(completion), float(latency_ms))
+        params = (float(ts if ts is not None else time.time()), model, provider, status, int(prompt), int(completion), float(latency_ms))
         if self._writer is not None:
             self._writer.enqueue(sql, params)
             return

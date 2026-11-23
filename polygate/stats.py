@@ -89,6 +89,23 @@ class Stats:
             if client:
                 self.requests_by_client[client] += 1
 
+    def reset(self) -> None:
+        """Clear process-local counters while retaining the original start time."""
+        with self._lock:
+            self.calls.clear()
+            self.errors.clear()
+            self.prompt_tokens.clear()
+            self.completion_tokens.clear()
+            self.total_tokens.clear()
+            self.latency_ms.clear()
+            self.by_provider.clear()
+            self.requests.clear()
+            self.request_errors.clear()
+            self._latencies.clear()
+            self.calls_by_client.clear()
+            self.errors_by_client.clear()
+            self.requests_by_client.clear()
+
     def snapshot(self) -> dict:
         with self._lock:
             models = {}

@@ -18,10 +18,12 @@ dependencies = [
     "pyyaml>=6.0",
     "pydantic>=2.6",
     "cryptography>=42.0",
+    "python-multipart>=0.0.20",
 ]
 
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
+otel = ["opentelemetry-instrumentation-fastapi>=0.52b0"]
 dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10"]
 
 [project.urls]

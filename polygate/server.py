@@ -18,8 +18,10 @@ import asyncio
 import copy
 import hmac
 import json
+import logging
 import os
 import random
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -41,6 +43,7 @@ from .config import load_config
 from .configstore import ConfigStore, merge_config
 from .cost import CostTracker, compute_cost
 from .db import BatchWriter
+from .demo import DemoUpstream, demo_config, demo_status, seed_demo_history
 from .errors import (
     GatewayError,
     UpstreamError,
@@ -50,24 +53,34 @@ from .errors import (
     is_rate_limited,
     is_retryable,
 )
+from .governance import AdminIdentity, GovernanceStore
 from .metrics import Metrics
 from .ratelimit import RateLimiter
 from .requestlog import RequestLog
 from .router import Candidate
 from .runtime import RuntimeState, mask_key
 from .schemas import (
+    AdminLoginRequest,
+    AdminUserCreate,
+    AdminUserPatch,
     ChatRequest,
     ClientKeyCreate,
     ClientKeyPatch,
     CompatibilityProbeRequest,
     ConfigPatch,
+    ConfigRollbackRequest,
     EmbeddingsRequest,
+    ImagesGenerationRequest,
     ProviderTestRequest,
     ReplayLabRequest,
+    RerankRequest,
+    ResponsesRequest,
+    SpeechRequest,
 )
 from .secretstore import ProviderSecretStore
 from .stats import Stats
 from .store import UsageStore
+from .telemetry import access_log, configure_logging, configure_otel
 from .virtualkeys import VirtualKeyStore, hash_client_key
 
 # 透传给客户端的上游响应头（排除 x-request-id，它另存为 X-Upstream-Request-Id）
@@ -86,6 +99,9 @@ MAX_REQUEST_BYTES = int(os.environ.get("POLYGATE_MAX_REQUEST_BYTES", 10 * 1024 *
 MAX_AUDIO_BYTES = int(os.environ.get("POLYGATE_MAX_AUDIO_BYTES", 25 * 1024 * 1024))
 MAX_ERROR_BYTES = 64 * 1024
 MAX_SSE_EVENT_BYTES = 1024 * 1024
+_ADMIN_SESSION_COOKIE = "polygate_session"
+_ADMIN_CSRF_COOKIE = "polygate_csrf"
+_LOG = logging.getLogger(__name__)
 
 
 def _header_text(value: Any) -> str:
@@ -115,7 +131,6 @@ def _retry_after_seconds(value: str | None) -> float | None:
         return None
 
 
-
 def _resolve_config_path(config):
     """解析配置来源：显式参数 > 环境变量 > config.yaml > config.example.yaml。"""
     if config:
@@ -126,6 +141,41 @@ def _resolve_config_path(config):
     if os.path.exists("config.yaml"):
         return "config.yaml"
     return "config.example.yaml"
+
+
+def _validate_secure_mode(cfg: dict, *, demo: bool) -> None:
+    """Fail closed when production explicitly requests secure deployment."""
+    required = os.environ.get("POLYGATE_REQUIRE_SECURE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not required or demo:
+        return
+    auth = cfg.get("auth") if isinstance(cfg.get("auth"), dict) else {}
+    gateway_key = str(auth.get("api_key") or "").strip()
+    admin_key = str(auth.get("admin_key") or "").strip()
+    errors: list[str] = []
+    if not gateway_key or gateway_key == "change-me":
+        errors.append("auth.api_key must be set to a non-default value")
+    master_key = os.environ.get("POLYGATE_MASTER_KEY", "").strip()
+    if not master_key:
+        errors.append("POLYGATE_MASTER_KEY is required for encrypted provider credentials")
+    elif len(master_key) < 32:
+        errors.append("POLYGATE_MASTER_KEY must contain at least 32 characters")
+    admin_username = os.environ.get("POLYGATE_ADMIN_USERNAME", "admin").strip()
+    admin_password = os.environ.get("POLYGATE_ADMIN_PASSWORD", "")
+    has_admin_account = bool(admin_password.strip() and admin_username)
+    has_separate_admin_key = bool(admin_key and admin_key != gateway_key and admin_key != "change-me")
+    if not has_admin_account and not has_separate_admin_key:
+        errors.append("configure POLYGATE_ADMIN_PASSWORD or a separate auth.admin_key")
+    elif admin_password and len(admin_password) < 10:
+        errors.append("POLYGATE_ADMIN_PASSWORD must contain at least 10 characters")
+    if admin_password and len(admin_username) > 80:
+        errors.append("POLYGATE_ADMIN_USERNAME must be at most 80 characters")
+    if errors:
+        raise RuntimeError("secure mode configuration rejected: " + "; ".join(errors))
 
 
 def _merge_config_patch(overrides: dict, payload: ConfigPatch) -> tuple[dict, list[str]]:
@@ -197,6 +247,33 @@ def _config_diff(before: dict, after: dict) -> list[dict]:
     return changes
 
 
+_HISTORY_SECRET_KEYS = frozenset(
+    {
+        "admin_key",
+        "api_key",
+        "api_keys",
+        "client_keys",
+        "password",
+        "private_key",
+        "secret",
+        "token",
+    }
+)
+
+
+def _history_safe_config(value: Any) -> Any:
+    """Remove credential material before a configuration snapshot enters history."""
+    if isinstance(value, dict):
+        return {
+            str(key): _history_safe_config(item)
+            for key, item in value.items()
+            if str(key).lower() not in _HISTORY_SECRET_KEYS
+        }
+    if isinstance(value, list):
+        return [_history_safe_config(item) for item in value]
+    return copy.deepcopy(value)
+
+
 def _upstream_headers(resp: httpx.Response) -> dict:
     """透传上游的排障/限流响应头，并把上游 x-request-id 改名避免与网关冲突。"""
     out: dict = {}
@@ -216,14 +293,14 @@ def _response_payload(response: Response, include_response: bool) -> tuple[Any, 
     try:
         data = json.loads(raw)
     except Exception:
-        preview = raw[:64 * 1024].decode("utf-8", "replace")
+        preview = raw[: 64 * 1024].decode("utf-8", "replace")
         return (preview if include_response else None), 0, 0
     prompt, completion = _usage_from_payload(data)
     if not include_response:
         return None, prompt, completion
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(encoded) > 256 * 1024:
-        return {"truncated": True, "preview": encoded[:256 * 1024]}, prompt, completion
+        return {"truncated": True, "preview": encoded[: 256 * 1024]}, prompt, completion
     return data, prompt, completion
 
 
@@ -231,8 +308,14 @@ def _usage_from_payload(data: Any) -> tuple[int, int]:
     if not isinstance(data, dict):
         return 0, 0
     usage = data.get("usage") or {}
-    prompt = int(usage.get("prompt_tokens", usage.get("total_tokens", 0)) or 0)
-    completion = int(usage.get("completion_tokens", 0) or 0)
+    try:
+        prompt = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+        completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+        total = int(usage.get("total_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    if prompt <= 0 and total > 0:
+        prompt = max(0, total - completion)
     return prompt, completion
 
 
@@ -262,10 +345,11 @@ def _detected_requirements(payload: dict, explicit: set[str] | None = None) -> s
         required.add("tools")
     response_format = payload.get("response_format")
     if isinstance(response_format, dict) and response_format.get("type") in (
-        "json_object", "json_schema",
+        "json_object",
+        "json_schema",
     ):
         required.add("json")
-    if _contains_image_input(payload.get("messages")):
+    if _contains_image_input(payload.get("messages")) or _contains_image_input(payload.get("input")):
         required.add("vision")
     modalities = payload.get("modalities")
     if isinstance(modalities, list):
@@ -346,15 +430,27 @@ def _extract_stream_usage(line: bytes, usage: dict) -> dict:
     except Exception:
         return usage
     u = obj.get("usage") if isinstance(obj, dict) else None
+    if isinstance(u, dict) is False and isinstance(obj, dict):
+        response = obj.get("response")
+        u = response.get("usage") if isinstance(response, dict) else None
     if isinstance(u, dict):
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            v = u.get(k)
-            if isinstance(v, (int, float)):
-                usage[k] = int(v)
+        try:
+            prompt = int(u.get("prompt_tokens", u.get("input_tokens", 0)) or 0)
+            completion = int(u.get("completion_tokens", u.get("output_tokens", 0)) or 0)
+            total = int(u.get("total_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return usage
+        if prompt:
+            usage["prompt_tokens"] = prompt
+        if completion:
+            usage["completion_tokens"] = completion
+        if total or prompt or completion:
+            usage["total_tokens"] = total or prompt + completion
     return usage
 
 
-def create_app(config: str | dict | None = None) -> FastAPI:
+def create_app(config: str | dict | None = None, *, demo: bool | None = None) -> FastAPI:
+    configure_logging()
     # 每个 app 实例持有独立状态，避免多实例互相污染。
     client: httpx.AsyncClient | None = None
     stats = Stats()
@@ -367,23 +463,63 @@ def create_app(config: str | dict | None = None) -> FastAPI:
     writer: BatchWriter | None = None
     quota: QuotaChecker | None = None
 
-    if isinstance(config, dict):
-        base_cfg = config
+    demo_enabled = (
+        bool(demo)
+        if demo is not None
+        else os.environ.get("POLYGATE_DEMO", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    demo_upstream: DemoUpstream | None = DemoUpstream() if demo_enabled else None
+    demo_temp_dir = tempfile.TemporaryDirectory(prefix="polygate-demo-") if demo_enabled else None
+    if demo_upstream is not None:
+        # Demo mode is intentionally zero-config and always isolated from real
+        # provider credentials and production request data.
+        base_cfg = demo_config(demo_upstream.base_url)
+        if demo_temp_dir is not None:
+            base_cfg["db_path"] = os.path.join(demo_temp_dir.name, "polygate-demo.db")
+        config_path = None
+    elif isinstance(config, dict):
+        base_cfg = copy.deepcopy(config)
         config_path: str | None = None
     else:
         config_path = _resolve_config_path(config)
         base_cfg = load_config(config_path)
 
+    redis_url = os.environ.get("POLYGATE_REDIS_URL", "").strip()
+    if redis_url and not demo_enabled:
+        redis_cfg = base_cfg.setdefault("redis", {})
+        if not isinstance(redis_cfg, dict):
+            raise RuntimeError("redis configuration must be an object")
+        redis_cfg["url"] = redis_url
+
+    _validate_secure_mode(base_cfg, demo=demo_enabled)
+
     # 数据库路径优先级：环境变量 POLYGATE_DB_PATH > 配置文件 db_path > 默认值。
     # 环境变量用于容器场景：把 DB 显式指到挂载卷内，避免容器重建后数据丢失。
-    db_path = (
-        os.environ.get("POLYGATE_DB_PATH")
-        or base_cfg.get("db_path", "polygate.db")
-        or None
-    )
-    config_store = ConfigStore(db_path)
+    db_path = os.environ.get("POLYGATE_DB_PATH") or base_cfg.get("db_path", "polygate.db") or None
+    config_history_limit = int(os.environ.get("POLYGATE_CONFIG_HISTORY_LIMIT", "200"))
+    config_store = ConfigStore(db_path, history_limit=config_history_limit)
     client_key_store = VirtualKeyStore(db_path)
     secret_store = ProviderSecretStore(db_path)
+    governance_store = GovernanceStore(
+        db_path,
+        session_hours=float(os.environ.get("POLYGATE_SESSION_HOURS", "12")),
+    )
+    bootstrap_username = os.environ.get("POLYGATE_ADMIN_USERNAME", "admin").strip() or "admin"
+    bootstrap_password = os.environ.get("POLYGATE_ADMIN_PASSWORD", "")
+    if bootstrap_password and governance_store.user_count() == 0:
+        try:
+            governance_store.create_user(
+                bootstrap_username,
+                bootstrap_password,
+                role="owner",
+                display_name="初始管理员",
+            )
+        except ValueError as exc:
+            if os.environ.get("POLYGATE_REQUIRE_SECURE", "").strip().lower() in {
+                "1", "true", "yes", "on",
+            } and not demo_enabled:
+                raise RuntimeError(f"secure mode administrator bootstrap failed: {exc}") from exc
+            _LOG.warning("admin bootstrap skipped: %s", exc)
     initial_overrides = config_store.load()
 
     def _import_legacy_client_keys(overrides: dict, cfg: dict | None = None) -> bool:
@@ -406,11 +542,37 @@ def create_app(config: str | dict | None = None) -> FastAPI:
     initial_overrides, _ = secret_store.stage_overrides(initial_overrides)
     if initial_overrides != original_overrides:
         config_store.save(initial_overrides)
-    secret_store.prune(secret_store.referenced(initial_overrides))
+    initial_secret_refs = secret_store.referenced(initial_overrides)
+    for retained_version in config_store.version_data():
+        initial_secret_refs.update(secret_store.referenced(retained_version.get("data") or {}))
+    secret_store.prune(initial_secret_refs)
+    config_store.record_version(
+        config_store.revision(),
+        "system",
+        "startup",
+        _history_safe_config(initial_overrides),
+        "启动时当前覆盖配置",
+    )
 
     def _runtime_config(overrides: dict, cfg: dict | None = None) -> dict:
         merged = merge_config(base_cfg if cfg is None else cfg, overrides)
         return secret_store.resolve_merged_config(merged, overrides)
+
+    def _record_config_version(action: str, actor: str, note: str = "") -> int:
+        overrides = config_store.load()
+        return config_store.record_version(
+            config_store.revision(),
+            actor,
+            action,
+            _history_safe_config(overrides),
+            note,
+        )
+
+    def _prune_provider_secrets() -> int:
+        keep = secret_store.referenced(config_store.load())
+        for version in config_store.version_data():
+            keep.update(secret_store.referenced(version.get("data") or {}))
+        return secret_store.prune(keep)
 
     state = RuntimeState(
         _runtime_config(initial_overrides),
@@ -469,8 +631,15 @@ def create_app(config: str | dict | None = None) -> FastAPI:
 
     # ---------- 记录与日志 ----------
     def _record_stats(
-        model, provider, status, prompt=0, completion=0, latency_ms=0.0,
-        key_label=None, client=None, budget_ticket=None,
+        model,
+        provider,
+        status,
+        prompt=0,
+        completion=0,
+        latency_ms=0.0,
+        key_label=None,
+        client=None,
+        budget_ticket=None,
     ):
         stats.record(model, provider, status, prompt, completion, latency_ms, client=client)
         if store is not None:
@@ -496,15 +665,37 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             metrics.observe("polygate_request_duration_seconds", latency_ms / 1000.0, {"model": model})
         return request_cost
 
-    def _log_request(ctx, provider, model_name, key_label, status, status_code, latency, request, response, error, upstream_model=None):
+    def _log_request(
+        ctx,
+        provider,
+        model_name,
+        key_label,
+        status,
+        status_code,
+        latency,
+        request,
+        response,
+        error,
+        upstream_model=None,
+    ):
         if reqlog is None:
             return
         try:
             reqlog.log(
-                req_id=ctx["req_id"], endpoint=ctx["endpoint"], model=model_name, provider=provider,
-                key_label=key_label, status=status, status_code=status_code, latency_ms=latency,
-                request=request, response=response, error=error, upstream_model=upstream_model,
-                client=ctx.get("client", ""), logical_id=ctx.get("logical_id", ""),
+                req_id=ctx["req_id"],
+                endpoint=ctx["endpoint"],
+                model=model_name,
+                provider=provider,
+                key_label=key_label,
+                status=status,
+                status_code=status_code,
+                latency_ms=latency,
+                request=request,
+                response=response,
+                error=error,
+                upstream_model=upstream_model,
+                client=ctx.get("client", ""),
+                logical_id=ctx.get("logical_id", ""),
             )
         except Exception:
             pass
@@ -562,9 +753,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         if isinstance(content, str):
             return content
         if isinstance(content, list):
-            return "".join(
-                str(part.get("text", "")) for part in content if isinstance(part, dict)
-            )
+            return "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
         return ""
 
     async def _compat_call(cand: Candidate, probe: str) -> dict:
@@ -588,7 +777,9 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                     detail["error"] = await resp.aread()
                     detail["error"] = bytes(detail["error"])[:500].decode("utf-8", "replace")
                 return {
-                    "probe": probe, "ok": ok, "status_code": status_code,
+                    "probe": probe,
+                    "ok": ok,
+                    "status_code": status_code,
                     "latency_ms": round((time.perf_counter() - started) * 1000, 3),
                     "detail": detail,
                 }
@@ -604,18 +795,20 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 payload["stream_options"] = {"include_usage": True}
             elif probe == "tools":
                 payload["messages"][0]["content"] = "Call ping with value ok. Do not answer in prose."
-                payload["tools"] = [{
-                    "type": "function",
-                    "function": {
-                        "name": "ping",
-                        "description": "Return the supplied value.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"value": {"type": "string"}},
-                            "required": ["value"],
+                payload["tools"] = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "ping",
+                            "description": "Return the supplied value.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                                "required": ["value"],
+                            },
                         },
-                    },
-                }]
+                    }
+                ]
                 payload["tool_choice"] = "auto"
                 payload["max_tokens"] = 48
             elif probe == "json":
@@ -627,7 +820,11 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 usage: dict = {}
                 buffer = b""
                 async with client.stream(
-                    "POST", cand.provider.chat_url, json=payload, headers=headers, timeout=timeout,
+                    "POST",
+                    cand.provider.chat_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
                 ) as resp:
                     status_code = resp.status_code
                     detail["rate_limit_headers"] = _upstream_headers(resp)
@@ -643,12 +840,16 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                                     usage = _extract_stream_usage(line, usage)
                             if len(buffer) > MAX_SSE_EVENT_BYTES:
                                 buffer = b""
-                            if len(usage) and any(int(v or 0) > 0 for v in usage.values() if isinstance(v, (int, float))):
+                            if len(usage) and any(
+                                int(v or 0) > 0 for v in usage.values() if isinstance(v, (int, float))
+                            ):
                                 # Already enough to prove usage events are emitted.
                                 break
                 detail["usage"] = usage
-                ok = status_code is not None and status_code < 400 and any(
-                    int(v or 0) > 0 for v in usage.values() if isinstance(v, (int, float))
+                ok = (
+                    status_code is not None
+                    and status_code < 400
+                    and any(int(v or 0) > 0 for v in usage.values() if isinstance(v, (int, float)))
                 )
             else:
                 resp = await client.post(cand.provider.chat_url, json=payload, headers=headers, timeout=timeout)
@@ -704,13 +905,16 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         routes: dict[tuple[str, str, str], dict] = {}
         for row in rows:
             key = (row["provider"], row["model"], row["upstream_model"])
-            item = routes.setdefault(key, {
-                "provider": row["provider"],
-                "model": row["model"],
-                "upstream_model": row["upstream_model"],
-                "probes": {},
-                "capabilities": [],
-            })
+            item = routes.setdefault(
+                key,
+                {
+                    "provider": row["provider"],
+                    "model": row["model"],
+                    "upstream_model": row["upstream_model"],
+                    "probes": {},
+                    "capabilities": [],
+                },
+            )
             item["probes"][row["probe"]] = {
                 "ok": row["ok"],
                 "status_code": row["status_code"],
@@ -718,11 +922,13 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 "detail": row["detail"],
             }
         for item in routes.values():
-            item["capabilities"] = sorted({
-                _COMPAT_CAPABILITY_NAMES[name]
-                for name, result in item["probes"].items()
-                if result["ok"] and name in _COMPAT_CAPABILITY_NAMES
-            })
+            item["capabilities"] = sorted(
+                {
+                    _COMPAT_CAPABILITY_NAMES[name]
+                    for name, result in item["probes"].items()
+                    if result["ok"] and name in _COMPAT_CAPABILITY_NAMES
+                }
+            )
         return {
             "run_id": rows[-1]["run_id"] if rows else None,
             "tested_at": rows[-1]["ts"] if rows else None,
@@ -759,6 +965,8 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             budget_ledger = BudgetLedger(db_path, writer=writer)
         compat_store = CompatibilityStore(db_path, writer=writer)
         quota = QuotaChecker(limiter=state.limiter, store=reqlog, cost=cost, budget=budget_ledger)
+        if demo_enabled:
+            seed_demo_history(store, reqlog, cost)
         health_task = asyncio.create_task(_health_loop())
         cleanup_task = asyncio.create_task(_cleanup_loop()) if db_path else None
         try:
@@ -789,6 +997,11 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             config_store.close()
             client_key_store.close()
             secret_store.close()
+            governance_store.close()
+            if demo_upstream is not None:
+                demo_upstream.close()
+            if demo_temp_dir is not None:
+                demo_temp_dir.cleanup()
 
     app = FastAPI(
         title="polygate",
@@ -797,6 +1010,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.mount("/admin/assets", StaticFiles(directory=str(WEB_DIR)), name="admin-assets")
+    app.state.demo_enabled = demo_enabled
 
     # ---------- 全局中间件：请求 ID + 请求体大小限制 ----------
     @app.middleware("http")
@@ -808,8 +1022,9 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         """
         req_id = uuid.uuid4().hex
         request.state.polygate_req_id = req_id
+        started = time.perf_counter()
 
-        body_limit = MAX_AUDIO_BYTES if request.url.path == "/v1/audio/transcriptions" else MAX_REQUEST_BYTES
+        body_limit = MAX_AUDIO_BYTES if request.url.path.startswith("/v1/audio/") else MAX_REQUEST_BYTES
         received = 0
         original_receive = request.receive
 
@@ -844,15 +1059,34 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             except ValueError:
                 pass
 
+        status_code = 500
         try:
             response = await call_next(request)
+            status_code = response.status_code
         except RequestTooLarge:
+            status_code = 413
             return Response(
-                content=json.dumps(_error_body(
-                    f"request body too large (limit {body_limit} bytes)",
-                    "invalid_request_error", "request_too_large",
-                ), ensure_ascii=False),
-                status_code=413, media_type="application/json", headers={"X-Request-ID": req_id},
+                content=json.dumps(
+                    _error_body(
+                        f"request body too large (limit {body_limit} bytes)",
+                        "invalid_request_error",
+                        "request_too_large",
+                    ),
+                    ensure_ascii=False,
+                ),
+                status_code=413,
+                media_type="application/json",
+                headers={"X-Request-ID": req_id},
+            )
+        finally:
+            access_log(
+                request_id=req_id,
+                method=request.method,
+                path=request.url.path,
+                status_code=status_code,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                client_ip=request.client.host if request.client else "",
+                user_agent=request.headers.get("user-agent", ""),
             )
         response.headers.setdefault("X-Request-ID", req_id)
         if request.url.path.startswith("/admin/assets/"):
@@ -940,11 +1174,12 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         if reason:
             _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
             raise GatewayError(429, reason, error_type="rate_limit_error")
-        reason = await asyncio.to_thread(quota.reserve, policy, client_name)
+        reason = await asyncio.to_thread(quota.reserve, policy, client_name, limiter)
         if reason:
             _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
             raise GatewayError(
-                403 if "budget" in reason else 429, reason,
+                403 if "budget" in reason else 429,
+                reason,
                 error_type="insufficient_quota" if "budget" in reason else "rate_limit_error",
             )
         try:
@@ -973,13 +1208,62 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         if not was_open and circuit.snapshot()["state"] == "open":
             _alert("circuit_open", f"Provider {provider_name} 熔断已打开")
 
-    def _check_admin(request: Request) -> None:
+    def _admin_identity(request: Request) -> AdminIdentity:
         key = state.admin_key
-        if key and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {key}"):
-            raise HTTPException(status_code=401, detail="invalid admin key")
+        header = request.headers.get("authorization", "")
+        if key and hmac.compare_digest(header, f"Bearer {key}"):
+            return AdminIdentity("admin-key", "owner", "key")
+        session_token = request.cookies.get(_ADMIN_SESSION_COOKIE, "")
+        if session_token:
+            resolved = governance_store.resolve_session(session_token)
+            if resolved:
+                identity, _ = resolved
+                return identity
+        # Development compatibility: an explicitly empty key keeps local-only
+        # setups usable. Production security mode rejects that configuration.
+        if not key and not governance_store.user_count():
+            return AdminIdentity("local-open", "owner", "open")
+        raise HTTPException(status_code=401, detail="invalid admin credentials")
+
+    def _check_admin(request: Request, minimum: str = "viewer") -> AdminIdentity:
+        identity = _admin_identity(request)
+        if identity.method == "session" and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            csrf = request.headers.get("x-csrf-token", "")
+            session_token = request.cookies.get(_ADMIN_SESSION_COOKIE, "")
+            if not governance_store.csrf_valid(session_token, csrf):
+                raise HTTPException(status_code=403, detail="invalid csrf token")
+        if not identity.allows(minimum):
+            raise HTTPException(status_code=403, detail=f"{minimum} role required")
+        request.state.admin_identity = identity
+        return identity
+
+    def _audit(
+        request: Request,
+        action: str,
+        *,
+        resource: str = "",
+        outcome: str = "ok",
+        before_hash: str = "",
+        after_hash: str = "",
+        detail: dict | None = None,
+    ) -> None:
+        identity = getattr(request.state, "admin_identity", None)
+        governance_store.audit(
+            identity,
+            action,
+            resource=resource,
+            outcome=outcome,
+            ip=request.client.host if request.client else "",
+            user_agent=request.headers.get("user-agent", ""),
+            before_hash=before_hash,
+            after_hash=after_hash,
+            detail=detail,
+        )
 
     # ---------- 上游转发 ----------
-    async def _forward_nonstream(cand: Candidate, payload: dict, model_name: str, url: str, ctx: dict, log_request=None) -> JSONResponse:
+    async def _forward_nonstream(
+        cand: Candidate, payload: dict, model_name: str, url: str, ctx: dict, log_request=None
+    ) -> JSONResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
         start = time.time()
@@ -991,14 +1275,53 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         try:
             resp = await client.post(url, json=payload, headers=headers, timeout=_timeout_for(cand.provider))
         except httpx.HTTPError as exc:
-            _record_stats(model_name, cand.provider_name, "error", key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", None, 0.0, request_for_log, None, str(exc), upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                None,
+                0.0,
+                request_for_log,
+                None,
+                str(exc),
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(None, str(exc)) from exc
 
         latency = (time.time() - start) * 1000
         if resp.status_code >= 400:
-            _record_stats(model_name, cand.provider_name, "error", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", resp.status_code, latency, request_for_log, None, resp.text[:500], upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                resp.status_code,
+                latency,
+                request_for_log,
+                None,
+                resp.text[:500],
+                upstream_model=cand.upstream_model,
+            )
             # 保留上游原始 body 与响应头：4xx 才能原样回传给客户端，
             # Retry-After / ratelimit-* 也才能透传出去。
             raise UpstreamError(
@@ -1012,16 +1335,55 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             data = resp.json()
         except Exception as exc:
             msg = f"upstream returned non-JSON response with status {resp.status_code}: {resp.text[:200]}"
-            _record_stats(model_name, cand.provider_name, "error", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", 502, latency, request_for_log, None, msg, upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                502,
+                latency,
+                request_for_log,
+                None,
+                msg,
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(502, msg) from exc
 
-
-        usage = data.get("usage") or {}
-        prompt = int(usage.get("prompt_tokens", usage.get("total_tokens", 0)) or 0)
-        completion = int(usage.get("completion_tokens", 0) or 0)
-        _record_stats(model_name, cand.provider_name, "ok", prompt=prompt, completion=completion, latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-        _log_request(ctx, cand.provider_name, model_name, key_label, "ok", 200, latency, request_for_log, data, None, upstream_model=cand.upstream_model)
+        prompt, completion = _usage_from_payload(data)
+        _record_stats(
+            model_name,
+            cand.provider_name,
+            "ok",
+            prompt=prompt,
+            completion=completion,
+            latency_ms=latency,
+            key_label=key_label,
+            client=client_name,
+            budget_ticket=budget_ticket,
+        )
+        _log_request(
+            ctx,
+            cand.provider_name,
+            model_name,
+            key_label,
+            "ok",
+            200,
+            latency,
+            request_for_log,
+            data,
+            None,
+            upstream_model=cand.upstream_model,
+        )
 
         headers_out = _upstream_headers(resp)
         headers_out["X-Request-ID"] = ctx["req_id"]
@@ -1030,7 +1392,15 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         # 直接透传上游原始字节，避免「解析成 dict 再重新序列化」的双重开销
         return Response(content=resp.content, media_type="application/json", headers=headers_out)
 
-    async def _stream(cand: Candidate, payload: dict, model_name: str, ctx: dict, log_request=None) -> StreamingResponse:
+    async def _stream(
+        cand: Candidate,
+        payload: dict,
+        model_name: str,
+        ctx: dict,
+        log_request=None,
+        *,
+        url: str | None = None,
+    ) -> StreamingResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
         start = time.time()
@@ -1042,7 +1412,10 @@ def create_app(config: str | dict | None = None) -> FastAPI:
 
         async def _send(payload_to_send: dict):
             req = client.build_request(
-                "POST", cand.provider.chat_url, json=payload_to_send, headers=headers,
+                "POST",
+                url or cand.provider.chat_url,
+                json=payload_to_send,
+                headers=headers,
                 timeout=_timeout_for(cand.provider),
             )
             return await client.send(req, stream=True)
@@ -1050,8 +1423,27 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         try:
             resp = await _send(payload)
         except httpx.HTTPError as exc:
-            _record_stats(model_name, cand.provider_name, "error", key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", None, 0.0, request_for_log, None, str(exc), upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                None,
+                0.0,
+                request_for_log,
+                None,
+                str(exc),
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(None, str(exc)) from exc
 
         # 部分厂商（DashScope/GLM 等）不接受 stream_options，返回 400 时去掉后重试一次
@@ -1061,23 +1453,61 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             try:
                 resp = await _send(retry_payload)
             except httpx.HTTPError as exc:
-                _record_stats(model_name, cand.provider_name, "error", key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-                _log_request(ctx, cand.provider_name, model_name, key_label, "error", None, 0.0, request_for_log, None, str(exc), upstream_model=cand.upstream_model)
+                _record_stats(
+                    model_name,
+                    cand.provider_name,
+                    "error",
+                    key_label=key_label,
+                    client=client_name,
+                    budget_ticket=budget_ticket,
+                )
+                _log_request(
+                    ctx,
+                    cand.provider_name,
+                    model_name,
+                    key_label,
+                    "error",
+                    None,
+                    0.0,
+                    request_for_log,
+                    None,
+                    str(exc),
+                    upstream_model=cand.upstream_model,
+                )
                 raise UpstreamError(None, str(exc)) from exc
 
         if resp.status_code >= 400:
             raw = await _bounded_error_bytes(resp)
             await resp.aclose()
             latency = (time.time() - start) * 1000
-            _record_stats(model_name, cand.provider_name, "error", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", resp.status_code, latency, request_for_log, None, raw[:500].decode("utf-8", "replace"), upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                resp.status_code,
+                latency,
+                request_for_log,
+                None,
+                raw[:500].decode("utf-8", "replace"),
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(
                 resp.status_code,
                 raw[:500].decode("utf-8", "replace"),
                 body=raw,
                 headers=_upstream_headers(resp),
             )
-
 
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         stream_error = None
@@ -1125,23 +1555,40 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 await resp.aclose()
                 latency = (time.time() - start) * 1000
                 _record_stats(
-                    model_name, cand.provider_name,
+                    model_name,
+                    cand.provider_name,
                     "error" if stream_error else "ok",
-                    prompt=usage["prompt_tokens"], completion=usage["completion_tokens"],
-                    latency_ms=latency, key_label=key_label, client=client_name,
+                    prompt=usage["prompt_tokens"],
+                    completion=usage["completion_tokens"],
+                    latency_ms=latency,
+                    key_label=key_label,
+                    client=client_name,
                     budget_ticket=budget_ticket,
                 )
                 if stream_error:
                     actual = compute_cost(
-                        usage["prompt_tokens"], usage["completion_tokens"], state.pricing, model_name,
+                        usage["prompt_tokens"],
+                        usage["completion_tokens"],
+                        state.pricing,
+                        model_name,
                     )
                     _settle_budget_usage(
-                        budget_ticket, usage["prompt_tokens"], usage["completion_tokens"], actual,
+                        budget_ticket,
+                        usage["prompt_tokens"],
+                        usage["completion_tokens"],
+                        actual,
                     )
                 _log_request(
-                    ctx, cand.provider_name, model_name, key_label,
-                    "error" if stream_error else "ok", 200 if not stream_error else None, latency,
-                    request_for_log, {"stream": True, "usage": usage}, stream_error,
+                    ctx,
+                    cand.provider_name,
+                    model_name,
+                    key_label,
+                    "error" if stream_error else "ok",
+                    200 if not stream_error else None,
+                    latency,
+                    request_for_log,
+                    {"stream": True, "usage": usage},
+                    stream_error,
                     upstream_model=cand.upstream_model,
                 )
 
@@ -1151,7 +1598,17 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         headers_out["X-Polygate-Upstream-Model"] = _header_text(cand.upstream_model)
         return StreamingResponse(gen(), media_type="text/event-stream", headers=headers_out)
 
-    async def _forward_transcription(cand: Candidate, model_name: str, content: bytes, filename: str, content_type: str, extra: dict, ctx: dict) -> JSONResponse:
+    async def _forward_transcription(
+        cand: Candidate,
+        model_name: str,
+        content: bytes,
+        filename: str,
+        content_type: str,
+        extra: dict,
+        ctx: dict,
+        *,
+        url: str | None = None,
+    ) -> JSONResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
         start = time.time()
@@ -1165,16 +1622,61 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         files = {"file": (filename, content, content_type)}
         request_for_log = {**extra, "model": model_name}
         try:
-            resp = await client.post(cand.provider.transcriptions_url, data=payload_data, files=files, headers=headers, timeout=_timeout_for(cand.provider))
+            resp = await client.post(
+                url or cand.provider.transcriptions_url,
+                data=payload_data,
+                files=files,
+                headers=headers,
+                timeout=_timeout_for(cand.provider),
+            )
         except httpx.HTTPError as exc:
-            _record_stats(model_name, cand.provider_name, "error", key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", None, 0.0, request_for_log, None, str(exc), upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                None,
+                0.0,
+                request_for_log,
+                None,
+                str(exc),
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(None, str(exc)) from exc
 
         latency = (time.time() - start) * 1000
         if resp.status_code >= 400:
-            _record_stats(model_name, cand.provider_name, "error", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", resp.status_code, latency, request_for_log, None, resp.text[:500], upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                resp.status_code,
+                latency,
+                request_for_log,
+                None,
+                resp.text[:500],
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(
                 resp.status_code,
                 resp.text[:500],
@@ -1186,18 +1688,191 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             data = resp.json()
         except Exception as exc:
             msg = f"upstream returned non-JSON response with status {resp.status_code}: {resp.text[:200]}"
-            _record_stats(model_name, cand.provider_name, "error", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-            _log_request(ctx, cand.provider_name, model_name, key_label, "error", 502, latency, request_for_log, None, msg, upstream_model=cand.upstream_model)
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                502,
+                latency,
+                request_for_log,
+                None,
+                msg,
+                upstream_model=cand.upstream_model,
+            )
             raise UpstreamError(502, msg) from exc
 
-
-        _record_stats(model_name, cand.provider_name, "ok", latency_ms=latency, key_label=key_label, client=client_name, budget_ticket=budget_ticket)
-        _log_request(ctx, cand.provider_name, model_name, key_label, "ok", 200, latency, request_for_log, data, None, upstream_model=cand.upstream_model)
+        _record_stats(
+            model_name,
+            cand.provider_name,
+            "ok",
+            latency_ms=latency,
+            key_label=key_label,
+            client=client_name,
+            budget_ticket=budget_ticket,
+        )
+        _log_request(
+            ctx,
+            cand.provider_name,
+            model_name,
+            key_label,
+            "ok",
+            200,
+            latency,
+            request_for_log,
+            data,
+            None,
+            upstream_model=cand.upstream_model,
+        )
         headers_out = _upstream_headers(resp)
         headers_out["X-Request-ID"] = ctx["req_id"]
         headers_out["X-Polygate-Provider"] = _header_text(cand.provider_name)
         headers_out["X-Polygate-Upstream-Model"] = _header_text(cand.upstream_model)
         return JSONResponse(data, headers=headers_out)
+
+    async def _forward_binary(
+        cand: Candidate,
+        payload: dict,
+        model_name: str,
+        url: str,
+        ctx: dict,
+        log_request=None,
+    ) -> StreamingResponse:
+        """Stream an opaque upstream response such as generated audio."""
+        ctx["req_id"] = uuid.uuid4().hex
+        started = time.time()
+        headers = cand.provider.headers(cand.api_key)
+        key_label = mask_key(cand.api_key)
+        client_name = ctx.get("client", "")
+        budget_ticket = ctx.get("budget_ticket")
+        request_for_log = log_request if log_request is not None else payload
+        request = client.build_request(
+            "POST",
+            url,
+            json=payload,
+            headers=headers,
+            timeout=_timeout_for(cand.provider),
+        )
+        try:
+            resp = await client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                None,
+                0.0,
+                request_for_log,
+                None,
+                str(exc),
+                upstream_model=cand.upstream_model,
+            )
+            raise UpstreamError(None, str(exc)) from exc
+
+        if resp.status_code >= 400:
+            raw = await _bounded_error_bytes(resp)
+            await resp.aclose()
+            latency = (time.time() - started) * 1000
+            _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+            )
+            _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                resp.status_code,
+                latency,
+                request_for_log,
+                None,
+                raw[:500].decode("utf-8", "replace"),
+                upstream_model=cand.upstream_model,
+            )
+            raise UpstreamError(
+                resp.status_code,
+                raw[:500].decode("utf-8", "replace"),
+                body=raw,
+                headers=_upstream_headers(resp),
+            )
+
+        media_type = resp.headers.get("content-type") or "application/octet-stream"
+        bytes_sent = 0
+
+        async def gen():
+            nonlocal bytes_sent
+            error: str | None = None
+            try:
+                async for chunk in resp.aiter_bytes():
+                    bytes_sent += len(chunk)
+                    yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                error = "client disconnected"
+                raise
+            except Exception as exc:
+                error = str(exc)
+                raise
+            finally:
+                await resp.aclose()
+                latency = (time.time() - started) * 1000
+                _record_stats(
+                    model_name,
+                    cand.provider_name,
+                    "error" if error else "ok",
+                    latency_ms=latency,
+                    key_label=key_label,
+                    client=client_name,
+                    budget_ticket=budget_ticket,
+                )
+                _log_request(
+                    ctx,
+                    cand.provider_name,
+                    model_name,
+                    key_label,
+                    "error" if error else "ok",
+                    None if error else 200,
+                    latency,
+                    request_for_log,
+                    {"binary": True, "media_type": media_type, "bytes": bytes_sent},
+                    error,
+                    upstream_model=cand.upstream_model,
+                )
+
+        headers_out = _upstream_headers(resp)
+        headers_out["X-Request-ID"] = ctx["req_id"]
+        headers_out["X-Polygate-Provider"] = _header_text(cand.provider_name)
+        headers_out["X-Polygate-Upstream-Model"] = _header_text(cand.upstream_model)
+        for header in ("content-disposition", "content-length"):
+            value = resp.headers.get(header)
+            if value and "\n" not in value and "\r" not in value:
+                headers_out[header] = value
+        return StreamingResponse(gen(), media_type=media_type, headers=headers_out)
 
     async def _try_all(cands: list[Candidate], model_name: str, fn, snapshot=None):
         """依次尝试候选（Provider × Key），并在必要时故障切换。
@@ -1218,7 +1893,9 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         for attempt, cand in enumerate(cands[: snapshot.max_attempts]):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise GatewayError(504, f"total request timeout for model '{model_name}'", error_type="service_unavailable")
+                raise GatewayError(
+                    504, f"total request timeout for model '{model_name}'", error_type="service_unavailable"
+                )
             circuit = snapshot.circuits.get(cand.provider_name)
             if circuit is not None and not circuit.allow():
                 circuit_open = True
@@ -1245,7 +1922,9 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise GatewayError(504, f"total request timeout for model '{model_name}'", error_type="service_unavailable")
+                    raise GatewayError(
+                        504, f"total request timeout for model '{model_name}'", error_type="service_unavailable"
+                    )
                 result = await asyncio.wait_for(fn(cand), timeout=remaining)
                 if circuit is not None:
                     circuit.record_success()
@@ -1330,6 +2009,17 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             detail += f": {last.message[:300]}"
         raise GatewayError(502, detail, error_type="api_error")
 
+    def _ensure_model_kind(snapshot, model: str, allowed_kinds: set[str]) -> None:
+        if model not in snapshot.models:
+            return
+        kind = snapshot.model_kinds.get(model, "chat")
+        if kind not in allowed_kinds:
+            expected = ", ".join(sorted(allowed_kinds))
+            raise GatewayError(
+                400,
+                f"model '{model}' has kind '{kind}', which does not support this endpoint; expected kind: {expected}",
+                error_type="invalid_request_error",
+            )
 
     async def _handle_chat(
         body: ChatRequest,
@@ -1343,6 +2033,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             public_payload = body.model_dump(exclude_none=True)
             explicit = _normalize_requirements(public_payload.pop("polygate_requirements", []))
             required = _detected_requirements(public_payload, set(requirements or set()) | explicit)
+            _ensure_model_kind(snapshot, body.model, {"chat"})
             cands = snapshot.router.candidates(body.model, required)
         except Exception:
             _release_budget_ticket(budget_ticket)
@@ -1361,8 +2052,10 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             public_payload.setdefault("stream_options", {"include_usage": True})
         logical_id = uuid.uuid4().hex
         ctx = {
-            "endpoint": "/v1/chat/completions", "client": client_name,
-            "logical_id": logical_id, "budget_ticket": budget_ticket,
+            "endpoint": "/v1/chat/completions",
+            "client": client_name,
+            "logical_id": logical_id,
+            "budget_ticket": budget_ticket,
         }
 
         async def fn(cand: Candidate):
@@ -1370,7 +2063,9 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             upstream_payload = {**public_payload, "model": cand.upstream_model}
             if body.stream:
                 return await _stream(cand, upstream_payload, body.model, ctx, log_request=public_payload)
-            return await _forward_nonstream(cand, upstream_payload, body.model, cand.provider.chat_url, ctx, log_request=public_payload)
+            return await _forward_nonstream(
+                cand, upstream_payload, body.model, cand.provider.chat_url, ctx, log_request=public_payload
+            )
 
         try:
             result = await _try_all(cands, body.model, fn, snapshot)
@@ -1393,10 +2088,12 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             public_payload = body.model_dump(exclude_none=True)
             explicit = _normalize_requirements(public_payload.pop("polygate_requirements", []))
             required = _detected_requirements(public_payload, set(requirements or set()) | explicit)
+            _ensure_model_kind(snapshot, body.model, {"embeddings"})
             cands = snapshot.router.candidates(body.model, required)
         except Exception:
             _release_budget_ticket(budget_ticket)
             raise
+
         if not cands:
             _release_budget_ticket(budget_ticket)
             if body.model in snapshot.models and required:
@@ -1409,13 +2106,22 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"unknown embedding model: {body.model}")
         logical_id = uuid.uuid4().hex
         ctx = {
-            "endpoint": "/v1/embeddings", "client": client_name,
-            "logical_id": logical_id, "budget_ticket": budget_ticket,
+            "endpoint": "/v1/embeddings",
+            "client": client_name,
+            "logical_id": logical_id,
+            "budget_ticket": budget_ticket,
         }
 
         async def fn(cand: Candidate):
             upstream_payload = {**public_payload, "model": cand.upstream_model}
-            return await _forward_nonstream(cand, upstream_payload, body.model, cand.provider.embeddings_url, ctx, log_request=public_payload)
+            return await _forward_nonstream(
+                cand,
+                upstream_payload,
+                body.model,
+                cand.provider.embeddings_url,
+                ctx,
+                log_request=public_payload,
+            )
 
         try:
             result = await _try_all(cands, body.model, fn, snapshot)
@@ -1423,6 +2129,203 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             return result
         except (Exception, asyncio.CancelledError):
             stats.record_request(body.model, "error", client_name)
+            _release_budget_ticket(budget_ticket)
+            raise
+
+    async def _handle_json_protocol(
+        body,
+        *,
+        endpoint: str,
+        allowed_kinds: set[str],
+        url_attr: str,
+        client_name: str = "",
+        snapshot=None,
+        budget_ticket: dict | None = None,
+        requirements: set[str] | None = None,
+        stream_capable: bool = False,
+    ):
+        snapshot = snapshot or state.current
+        model = str(getattr(body, "model", "") or "")
+        try:
+            public_payload = body.model_dump(exclude_none=True)
+            explicit = _normalize_requirements(public_payload.pop("polygate_requirements", []))
+            required = _detected_requirements(public_payload, set(requirements or set()) | explicit)
+            _ensure_model_kind(snapshot, model, allowed_kinds)
+            cands = snapshot.router.candidates(model, required)
+        except Exception:
+            _release_budget_ticket(budget_ticket)
+            raise
+        if not cands:
+            _release_budget_ticket(budget_ticket)
+            if model in snapshot.models and required:
+                raise GatewayError(
+                    400,
+                    f"model '{model}' has no route supporting required capabilities: " + ", ".join(sorted(required)),
+                    error_type="invalid_request_error",
+                )
+            raise HTTPException(status_code=404, detail=f"unknown model: {model}")
+
+        logical_id = uuid.uuid4().hex
+        ctx = {
+            "endpoint": endpoint,
+            "client": client_name,
+            "logical_id": logical_id,
+            "budget_ticket": budget_ticket,
+        }
+
+        async def fn(cand: Candidate):
+            upstream_payload = {**public_payload, "model": cand.upstream_model}
+            url = str(getattr(cand.provider, url_attr))
+            if stream_capable and bool(public_payload.get("stream")):
+                return await _stream(
+                    cand,
+                    upstream_payload,
+                    model,
+                    ctx,
+                    log_request=public_payload,
+                    url=url,
+                )
+            return await _forward_nonstream(
+                cand,
+                upstream_payload,
+                model,
+                url,
+                ctx,
+                log_request=public_payload,
+            )
+
+        try:
+            result = await _try_all(cands, model, fn, snapshot)
+            stats.record_request(model, "ok", client_name)
+            return result
+        except (Exception, asyncio.CancelledError):
+            stats.record_request(model, "error", client_name)
+            _release_budget_ticket(budget_ticket)
+            raise
+
+    async def _handle_binary_protocol(
+        body,
+        *,
+        endpoint: str,
+        allowed_kinds: set[str],
+        url_attr: str,
+        client_name: str = "",
+        snapshot=None,
+        budget_ticket: dict | None = None,
+    ):
+        snapshot = snapshot or state.current
+        model = str(getattr(body, "model", "") or "")
+        try:
+            public_payload = body.model_dump(exclude_none=True)
+            _ensure_model_kind(snapshot, model, allowed_kinds)
+            cands = snapshot.router.candidates(model)
+        except Exception:
+            _release_budget_ticket(budget_ticket)
+            raise
+        if not cands:
+            _release_budget_ticket(budget_ticket)
+            raise HTTPException(status_code=404, detail=f"unknown model: {model}")
+        logical_id = uuid.uuid4().hex
+        ctx = {
+            "endpoint": endpoint,
+            "client": client_name,
+            "logical_id": logical_id,
+            "budget_ticket": budget_ticket,
+        }
+
+        async def fn(cand: Candidate):
+            upstream_payload = {**public_payload, "model": cand.upstream_model}
+            return await _forward_binary(
+                cand,
+                upstream_payload,
+                model,
+                str(getattr(cand.provider, url_attr)),
+                ctx,
+                log_request=public_payload,
+            )
+
+        try:
+            result = await _try_all(cands, model, fn, snapshot)
+            stats.record_request(model, "ok", client_name)
+            return result
+        except (Exception, asyncio.CancelledError):
+            stats.record_request(model, "error", client_name)
+            _release_budget_ticket(budget_ticket)
+            raise
+
+    async def _handle_audio_multipart(
+        request: Request,
+        *,
+        endpoint: str,
+        allowed_kinds: set[str],
+        url_attr: str,
+    ):
+        snapshot = state.current
+        client_name, policy = _resolve_client(request, snapshot)
+        form = await request.form()
+        model = str(form.get("model") or "")
+        upload = form.get("file")
+        if not model or upload is None:
+            raise HTTPException(status_code=400, detail="model and file are required")
+        if not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="file must be an uploaded file")
+
+        content = await upload.read()
+        filename = getattr(upload, "filename", None) or "audio.bin"
+        content_type = getattr(upload, "content_type", None) or "application/octet-stream"
+        extra = {key: value for key, value in form.items() if key not in {"model", "file"}}
+        budget_ticket = await _enforce_client(
+            client_name,
+            policy,
+            model,
+            snapshot,
+            {"model": model, **extra, "file_bytes": len(content)},
+            completion_is_relevant=False,
+        )
+        try:
+            requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
+            _ensure_model_kind(snapshot, model, allowed_kinds)
+            cands = snapshot.router.candidates(model, requirements)
+        except Exception:
+            _release_budget_ticket(budget_ticket)
+            raise
+        if not cands:
+            _release_budget_ticket(budget_ticket)
+            if model in snapshot.models and requirements:
+                raise GatewayError(
+                    400,
+                    f"audio model '{model}' has no route supporting required capabilities: "
+                    + ", ".join(sorted(requirements)),
+                    error_type="invalid_request_error",
+                )
+            raise HTTPException(status_code=404, detail=f"unknown model: {model}")
+
+        logical_id = uuid.uuid4().hex
+        ctx = {
+            "endpoint": endpoint,
+            "client": client_name,
+            "logical_id": logical_id,
+            "budget_ticket": budget_ticket,
+        }
+
+        async def fn(cand: Candidate):
+            return await _forward_transcription(
+                cand,
+                model,
+                content,
+                filename,
+                content_type,
+                extra,
+                ctx,
+                url=str(getattr(cand.provider, url_attr)),
+            )
+
+        try:
+            result = await _try_all(cands, model, fn, snapshot)
+            stats.record_request(model, "ok", client_name)
+            return result
+        except (Exception, asyncio.CancelledError):
+            stats.record_request(model, "error", client_name)
             _release_budget_ticket(budget_ticket)
             raise
 
@@ -1437,6 +2340,171 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
     }
+    login_failures: dict[str, list[float]] = {}
+
+    def _admin_identity_payload(request: Request) -> dict[str, Any]:
+        identity = _check_admin(request, "viewer")
+        user = governance_store.get_user(identity.user_id) if identity.user_id else None
+        return {
+            "authenticated": True,
+            "actor": identity.actor,
+            "display_name": (user or {}).get("display_name", ""),
+            "role": identity.role,
+            "method": identity.method,
+            "user_id": identity.user_id,
+            "csrf_required": identity.method == "session",
+            "permissions": {
+                "view": identity.allows("viewer"),
+                "operate": identity.allows("operator"),
+                "manage": identity.allows("owner"),
+            },
+        }
+
+    def _set_admin_cookies(response: Response, session, request: Request) -> None:
+        secure = request.url.scheme == "https" or os.environ.get("POLYGATE_COOKIE_SECURE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        response.set_cookie(
+            _ADMIN_SESSION_COOKIE,
+            session.token,
+            max_age=max(1, int(session.expires_at - time.time())),
+            httponly=True,
+            secure=secure,
+            samesite="strict",
+            path="/",
+        )
+        response.set_cookie(
+            _ADMIN_CSRF_COOKIE,
+            session.csrf_token,
+            max_age=max(1, int(session.expires_at - time.time())),
+            httponly=False,
+            secure=secure,
+            samesite="strict",
+            path="/",
+        )
+
+    @app.post("/v1/admin/login")
+    async def admin_login(payload: AdminLoginRequest, request: Request, response: Response):
+        ip = request.client.host if request.client else ""
+        username = payload.username.strip()
+        limiter_key = f"{ip}\0{username}"
+        now = time.monotonic()
+        failures = [stamp for stamp in login_failures.get(limiter_key, []) if now - stamp < 300]
+        if len(failures) >= 5:
+            login_failures[limiter_key] = failures
+            governance_store.audit(
+                AdminIdentity(username, "anonymous", "password"),
+                "admin.login",
+                outcome="rate_limited",
+                ip=ip,
+                user_agent=request.headers.get("user-agent", ""),
+            )
+            raise HTTPException(status_code=429, detail="too many login attempts; retry in 5 minutes")
+        user = governance_store.authenticate(username, payload.password)
+        if user is None:
+            failures.append(now)
+            login_failures[limiter_key] = failures
+            governance_store.audit(
+                AdminIdentity(username, "anonymous", "password"),
+                "admin.login",
+                outcome="denied",
+                ip=ip,
+                user_agent=request.headers.get("user-agent", ""),
+            )
+            raise HTTPException(status_code=401, detail="invalid username or password")
+        login_failures.pop(limiter_key, None)
+        session = governance_store.create_session(
+            user,
+            ip=ip,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        _set_admin_cookies(response, session, request)
+        governance_store.audit(
+            session.identity,
+            "admin.login",
+            resource=user["id"],
+            ip=ip,
+            user_agent=request.headers.get("user-agent", ""),
+            detail={"method": "password"},
+        )
+        return {
+            "authenticated": True,
+            "actor": user["username"],
+            "display_name": user.get("display_name", ""),
+            "role": user["role"],
+            "expires_at": session.expires_at,
+        }
+
+    @app.post("/v1/admin/logout")
+    async def admin_logout(request: Request, response: Response):
+        identity = _check_admin(request, "viewer")
+        token = request.cookies.get(_ADMIN_SESSION_COOKIE, "")
+        governance_store.revoke_session(token)
+        _audit(request, "admin.logout")
+        response.delete_cookie(_ADMIN_SESSION_COOKIE, path="/", samesite="strict")
+        response.delete_cookie(_ADMIN_CSRF_COOKIE, path="/", samesite="strict")
+        return {"ok": True, "actor": identity.actor}
+
+    @app.get("/v1/admin/me")
+    async def admin_me(request: Request):
+        return _admin_identity_payload(request)
+
+    @app.get("/v1/admin/users")
+    async def admin_users(request: Request):
+        _check_admin(request, "owner")
+        return governance_store.list_users()
+
+    @app.post("/v1/admin/users", status_code=201)
+    async def create_admin_user(payload: AdminUserCreate, request: Request):
+        _check_admin(request, "owner")
+        try:
+            user = governance_store.create_user(
+                payload.username,
+                payload.password,
+                role=payload.role,
+                display_name=payload.display_name,
+            )
+        except ValueError as exc:
+            _audit(request, "admin.user.create", outcome="error", detail={"error": str(exc)})
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        _audit(request, "admin.user.create", resource=user["id"], detail={"role": user["role"]})
+        return user
+
+    @app.patch("/v1/admin/users/{user_id}")
+    async def update_admin_user(user_id: str, payload: AdminUserPatch, request: Request):
+        _check_admin(request, "owner")
+        patch = payload.model_dump(exclude_unset=True)
+        before = governance_store.get_user(user_id)
+        if before is None:
+            raise HTTPException(status_code=404, detail="admin user not found")
+        try:
+            user = governance_store.update_user(user_id, patch)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="admin user not found") from None
+        except ValueError as exc:
+            _audit(request, "admin.user.update", resource=user_id, outcome="error", detail={"error": str(exc)})
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        if "password" in patch or (patch.get("active") is False):
+            governance_store.revoke_user_sessions(user_id)
+        changed = sorted(name for name in patch if name != "password")
+        if "password" in patch:
+            changed.append("password")
+        _audit(request, "admin.user.update", resource=user_id, detail={"changed": changed})
+        return user
+
+    @app.get("/v1/audit")
+    async def audit_events(
+        request: Request,
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        actor: str | None = Query(None, max_length=80),
+    ):
+        _check_admin(request, "owner")
+        rows = await asyncio.to_thread(governance_store.list_audit, limit, offset, actor)
+        return {"items": rows, "limit": limit, "offset": offset, "next_offset": offset + len(rows)}
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
@@ -1468,13 +2536,15 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         gauges = [("polygate_up", {}, 1.0)]
         if writer is not None:
             snapshot = writer.snapshot()
-            gauges.extend((
-                ("polygate_sqlite_queue_size", {}, float(snapshot["queued"])),
-                ("polygate_sqlite_writes_total", {}, float(snapshot["written"])),
-                ("polygate_sqlite_dropped_writes_total", {}, float(snapshot["dropped"])),
-                ("polygate_sqlite_failed_writes_total", {}, float(snapshot["failed"])),
-                ("polygate_sqlite_flush_timeouts_total", {}, float(snapshot["flush_timeouts"])),
-            ))
+            gauges.extend(
+                (
+                    ("polygate_sqlite_queue_size", {}, float(snapshot["queued"])),
+                    ("polygate_sqlite_writes_total", {}, float(snapshot["written"])),
+                    ("polygate_sqlite_dropped_writes_total", {}, float(snapshot["dropped"])),
+                    ("polygate_sqlite_failed_writes_total", {}, float(snapshot["failed"])),
+                    ("polygate_sqlite_flush_timeouts_total", {}, float(snapshot["flush_timeouts"])),
+                )
+            )
         for name, c in state.circuits.items():
             s = 0 if c.state == "closed" else (1 if c.state == "open" else 2)
             gauges.append(("polygate_provider_circuit_state", {"provider": name}, s))
@@ -1498,7 +2568,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
     @app.post("/v1/compatibility/run")
     async def run_compatibility(payload: CompatibilityProbeRequest, request: Request):
         """主动运行最小成本探针；工具调用和 JSON 探针需要管理员显式选择。"""
-        _check_admin(request)
+        _check_admin(request, "operator")
         if compat_store is None:
             raise HTTPException(status_code=503, detail="compatibility store unavailable")
         probes: list[str] = []
@@ -1528,10 +2598,12 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 if route_key in seen_routes:
                     continue
                 seen_routes.add(route_key)
-                routes.append((
-                    public_model,
-                    Candidate(route.provider, provider, provider.api_keys[0], route.model),
-                ))
+                routes.append(
+                    (
+                        public_model,
+                        Candidate(route.provider, provider, provider.api_keys[0], route.model),
+                    )
+                )
         if not routes:
             raise HTTPException(status_code=404, detail="no matching chat routes for compatibility probe")
         if len(routes) * len(probes) > 200:
@@ -1557,6 +2629,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                     {"provider": cand.provider_name, "probe": probe, "status": "ok" if result["ok"] else "error"},
                 )
         rows = await asyncio.to_thread(compat_store.latest, run_id, 5000)
+        _audit(request, "compatibility.run", resource=run_id, detail={"probes": probes, "routes": len(routes)})
         return _compat_view(rows)
 
     @app.post("/v1/providers/{provider_name}/test")
@@ -1565,7 +2638,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         request: Request,
         payload: ProviderTestRequest | None = None,
     ):
-        _check_admin(request)
+        _check_admin(request, "operator")
         existing = state.providers.get(provider_name)
         base_url = str(
             payload.base_url if payload and payload.base_url else (existing.base_url if existing else "")
@@ -1598,6 +2671,13 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                         break
                     raw.extend(chunk[:remaining])
         except httpx.HTTPError as exc:
+            _audit(
+                request,
+                "provider.test",
+                resource=provider_name,
+                outcome="error",
+                detail={"error": type(exc).__name__},
+            )
             return {
                 "provider": provider_name,
                 "ok": False,
@@ -1620,9 +2700,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 data = body.get("data") if isinstance(body, dict) else body
                 if isinstance(data, list):
                     discovered = [
-                        str(item.get("id"))
-                        for item in data[:500]
-                        if isinstance(item, dict) and item.get("id")
+                        str(item.get("id")) for item in data[:500] if isinstance(item, dict) and item.get("id")
                     ]
             except Exception:
                 error = "upstream did not return a JSON model list"
@@ -1644,17 +2722,29 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             "polygate_provider_test_total",
             {"provider": provider_name, "status": "ok" if ok else "error"},
         )
+        _audit(
+            request,
+            "provider.test",
+            resource=provider_name,
+            outcome="ok" if ok else "error",
+            detail={"status_code": status_code, "reachable": reachable},
+        )
         return result
 
     @app.get("/v1/models")
-    async def list_models(request: Request):
+    async def list_models(request: Request, kind: str | None = Query(None, max_length=40)):
         snapshot = state.current
         _resolve_client(request, snapshot)
-        # 只列出 chat 模型：embeddings / audio 模型不该出现在 OpenAI SDK 的模型列表里
+        selected_kind = (kind or "chat").strip().lower()
         data = [
-            {"id": name, "object": "model", "owned_by": routes[0].provider}
+            {
+                "id": name,
+                "object": "model",
+                "owned_by": routes[0].provider,
+                "polygate_kind": snapshot.model_kinds.get(name, "chat"),
+            }
             for name, routes in snapshot.models.items()
-            if snapshot.model_kinds.get(name, "chat") == "chat"
+            if selected_kind == "all" or snapshot.model_kinds.get(name, "chat") == selected_kind
         ]
         return {"object": "list", "data": data}
 
@@ -1666,7 +2756,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
 
     @app.post("/v1/client-keys")
     async def create_client_key(payload: ClientKeyCreate, request: Request):
-        _check_admin(request)
+        _check_admin(request, "owner")
         try:
             record, secret = client_key_store.create(
                 name=payload.name,
@@ -1678,31 +2768,43 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 monthly_budget=payload.monthly_budget,
                 expires_at=payload.expires_at,
                 note=payload.note,
+                workspace=payload.workspace,
+                department=payload.department,
             )
         except ValueError as exc:
+            _audit(request, "client_key.create", outcome="error", detail={"error": str(exc)})
             raise HTTPException(status_code=409, detail=str(exc)) from None
         try:
             _reload_runtime(_runtime_config(config_store.load()))
         except Exception:
             client_key_store.revoke(record.id)
+            _audit(request, "client_key.create", resource=record.id, outcome="error")
             raise HTTPException(status_code=500, detail="failed to publish client key") from None
+        _audit(
+            request,
+            "client_key.create",
+            resource=record.id,
+            detail={"workspace": record.workspace, "department": record.department},
+        )
         return {"key": secret, "client_key": record.public()}
 
     @app.patch("/v1/client-keys/{key_id}")
     async def update_client_key(key_id: str, payload: ClientKeyPatch, request: Request):
-        _check_admin(request)
+        _check_admin(request, "owner")
         try:
             record = client_key_store.update(key_id, payload.model_dump(exclude_unset=True))
         except KeyError:
             raise HTTPException(status_code=404, detail="client key not found") from None
         except ValueError as exc:
+            _audit(request, "client_key.update", resource=key_id, outcome="error", detail={"error": str(exc)})
             raise HTTPException(status_code=409, detail=str(exc)) from None
         _reload_runtime(_runtime_config(config_store.load()))
+        _audit(request, "client_key.update", resource=key_id, detail={"changed": sorted(payload.model_fields_set)})
         return record.public()
 
     @app.post("/v1/client-keys/{key_id}/rotate")
     async def rotate_client_key(key_id: str, request: Request):
-        _check_admin(request)
+        _check_admin(request, "owner")
         try:
             record, secret = client_key_store.rotate(key_id)
         except KeyError:
@@ -1710,16 +2812,18 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         _reload_runtime(_runtime_config(config_store.load()))
+        _audit(request, "client_key.rotate", resource=key_id)
         return {"key": secret, "client_key": record.public()}
 
     @app.delete("/v1/client-keys/{key_id}")
     async def revoke_client_key(key_id: str, request: Request):
-        _check_admin(request)
+        _check_admin(request, "owner")
         try:
             record = client_key_store.revoke(key_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="client key not found") from None
         _reload_runtime(_runtime_config(config_store.load()))
+        _audit(request, "client_key.revoke", resource=key_id)
         return record.public()
 
     # ---------- 配置读写（存 SQLite，绝不写回 yaml；热重载） ----------
@@ -1757,9 +2861,10 @@ def create_app(config: str | dict | None = None) -> FastAPI:
 
     @app.put("/v1/config")
     async def put_config(payload: ConfigPatch, request: Request):
-        _check_admin(request)
+        identity = _check_admin(request, "owner")
         current_overrides = config_store.load()
         current_revision = config_store.revision()
+        current_view = state.editable()
         if payload.revision and payload.revision != current_revision:
             raise HTTPException(status_code=409, detail="configuration changed; reload before saving")
         overrides, changed = _merge_config_patch(current_overrides, payload)
@@ -1767,7 +2872,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             candidate_cfg, candidate_view = _validate_effective_config(overrides)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"invalid configuration: {exc}") from None
-        diff = _config_diff(state.editable(), candidate_view)
+        diff = _config_diff(current_view, candidate_view)
         persisted_overrides, created_refs = secret_store.stage_overrides(overrides)
         if payload.revision:
             saved = config_store.save_if_revision(persisted_overrides, payload.revision)
@@ -1785,35 +2890,59 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         except Exception:
             config_store.save(current_overrides)
             secret_store.delete(created_refs)
-            raise HTTPException(status_code=500, detail="configuration publish failed; previous snapshot retained") from None
-        secret_store.prune(secret_store.referenced(persisted_overrides))
+            raise HTTPException(
+                status_code=500, detail="configuration publish failed; previous snapshot retained"
+            ) from None
+        _prune_provider_secrets()
         revision = config_store.revision()
+        _record_config_version("update", identity.actor, "通过管理台更新配置")
+        _audit(
+            request,
+            "config.update",
+            resource=revision,
+            before_hash=current_revision,
+            after_hash=revision,
+            detail={"changed": changed},
+        )
         return {
-            "ok": True, "changed": changed,
-            "providers": list(state.providers.keys()), "budget": dict(state.budget),
-            "revision": revision, "diff": diff,
+            "ok": True,
+            "changed": changed,
+            "providers": list(state.providers.keys()),
+            "budget": dict(state.budget),
+            "revision": revision,
+            "diff": diff,
         }
 
     @app.delete("/v1/config")
     async def reset_config(request: Request):
         """清除所有 SQLite 覆盖，回到 config.yaml 的原始配置。"""
-        _check_admin(request)
+        identity = _check_admin(request, "owner")
+        previous_revision = config_store.revision()
         try:
             _reload_runtime(_runtime_config({}))
         except Exception:
             raise HTTPException(status_code=500, detail="failed to build base configuration") from None
         config_store.save({})
-        secret_store.prune(set())
+        _prune_provider_secrets()
+        revision = config_store.revision()
+        _record_config_version("reset", identity.actor, "清除数据库覆盖，回到配置文件")
+        _audit(
+            request,
+            "config.reset",
+            resource=revision,
+            before_hash=previous_revision,
+            after_hash=revision,
+        )
         return {
             "ok": True,
             "providers": list(state.providers.keys()),
-            "revision": config_store.revision(),
+            "revision": revision,
         }
 
     @app.post("/v1/config/reload")
     async def reload_config(request: Request):
         nonlocal base_cfg
-        _check_admin(request)
+        identity = _check_admin(request, "owner")
         new_cfg = load_config(config_path) if config_path else base_cfg
         overrides = config_store.load()
         original = copy.deepcopy(overrides)
@@ -1828,11 +2957,78 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         base_cfg = new_cfg
         if overrides != original:
             config_store.save(overrides)
-        secret_store.prune(secret_store.referenced(overrides))
+        _prune_provider_secrets()
+        revision = config_store.revision()
+        _record_config_version("reload", identity.actor, "从配置文件重新加载")
+        _audit(request, "config.reload", resource=revision)
         return {
             "ok": True,
             "providers": list(state.providers.keys()),
-            "revision": config_store.revision(),
+            "revision": revision,
+        }
+
+    @app.get("/v1/config/history")
+    async def config_history(request: Request, limit: int = Query(50, ge=1, le=200)):
+        _check_admin(request)
+        return await asyncio.to_thread(config_store.history, limit)
+
+    @app.get("/v1/config/history/{version_id}")
+    async def config_history_version(version_id: int, request: Request):
+        _check_admin(request)
+        version = await asyncio.to_thread(config_store.get_version, version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="configuration version not found")
+        return version
+
+    @app.post("/v1/config/rollback")
+    async def rollback_config(payload: ConfigRollbackRequest, request: Request):
+        identity = _check_admin(request, "owner")
+        current_overrides = config_store.load()
+        current_revision = config_store.revision()
+        current_view = state.editable()
+        expected_revision = payload.revision or current_revision
+        if expected_revision != current_revision:
+            raise HTTPException(status_code=409, detail="configuration changed; reload before rolling back")
+        version = await asyncio.to_thread(config_store.get_version, payload.version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="configuration version not found")
+        candidate_overrides = copy.deepcopy(version.get("data") or {})
+        try:
+            _, candidate_view = _validate_effective_config(candidate_overrides)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"invalid configuration version: {exc}") from None
+        persisted_overrides, created_refs = secret_store.stage_overrides(candidate_overrides)
+        if not config_store.save_if_revision(persisted_overrides, current_revision):
+            secret_store.delete(created_refs)
+            raise HTTPException(status_code=409, detail="configuration changed; reload before rolling back")
+        try:
+            published_cfg = secret_store.resolve_merged_config(
+                merge_config(base_cfg, persisted_overrides), persisted_overrides
+            )
+            _reload_runtime(published_cfg)
+        except Exception:
+            config_store.save(current_overrides)
+            secret_store.delete(created_refs)
+            raise HTTPException(
+                status_code=500,
+                detail="configuration rollback failed; current snapshot retained",
+            ) from None
+        _prune_provider_secrets()
+        revision = config_store.revision()
+        _record_config_version("rollback", identity.actor, f"回滚到版本 {payload.version_id}")
+        _audit(
+            request,
+            "config.rollback",
+            resource=revision,
+            before_hash=current_revision,
+            after_hash=revision,
+            detail={"version_id": payload.version_id},
+        )
+        return {
+            "ok": True,
+            "version_id": payload.version_id,
+            "revision": revision,
+            "diff": _config_diff(current_view, candidate_view),
         }
 
     # ---------- 状态与统计 ----------
@@ -1850,9 +3046,12 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         for pol in state.client_keys.values():
             name = pol.name or pol.key_prefix or "client"
             u = await asyncio.to_thread(quota.usage, pol, name) if quota is not None else {}
+            record = client_key_store.get(pol.id)
             clients[name] = {
                 "id": pol.id,
                 "key_prefix": pol.key_prefix,
+                "workspace": record.workspace if record else "default",
+                "department": record.department if record else "",
                 "models": sorted(pol.models),
                 "rpm": pol.rpm,
                 "daily_calls": pol.daily_calls,
@@ -1861,10 +3060,18 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                 "expires_at": pol.expires_at,
                 "usage": u,
             }
-        alerting = state.alerter.snapshot() if state.alerter is not None else {"enabled": False, "muted_events": 0, "cooldown_sec": 0}
+        alerting = (
+            state.alerter.snapshot()
+            if state.alerter is not None
+            else {"enabled": False, "muted_events": 0, "cooldown_sec": 0}
+        )
         quota_persistent = bool(db_path)
         return {
             "version": __version__,
+            "demo": {
+                "enabled": demo_enabled,
+                "title": "十分钟看懂 polygate" if demo_enabled else "",
+            },
             "providers": prov_status,
             "models": [
                 {
@@ -1872,8 +3079,10 @@ def create_app(config: str | dict | None = None) -> FastAPI:
                     "kind": state.model_kinds.get(name, "chat"),
                     "routes": [
                         {
-                            "provider": r.provider, "model": r.model,
-                            "weight": r.weight, "capabilities": sorted(r.capabilities),
+                            "provider": r.provider,
+                            "model": r.model,
+                            "weight": r.weight,
+                            "capabilities": sorted(r.capabilities),
                         }
                         for r in routes
                     ],
@@ -1885,6 +3094,34 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             "quota_persistent": quota_persistent,
             "quota_note": "" if quota_persistent else "未配置 db_path，仅 RPM/白名单生效",
         }
+
+    @app.get("/v1/demo/status")
+    async def demo_info(request: Request):
+        _check_admin(request)
+        if not demo_enabled:
+            return {
+                "enabled": False,
+                "command": "python run.py --demo",
+                "title": "用独立演示环境体验项目能力",
+                "subtitle": "演示模式使用本地 Mock Provider 和临时数据库，不接触真实密钥。",
+            }
+        return demo_status()
+
+    @app.post("/v1/demo/reset")
+    async def demo_reset(request: Request):
+        _check_admin(request, "operator")
+        if not demo_enabled:
+            raise HTTPException(status_code=404, detail="demo mode is not enabled")
+        if writer is None:
+            raise HTTPException(status_code=503, detail="demo database is unavailable")
+        for table in ("requests", "costs", "calls", "budget_leases", "budget_periods"):
+            writer.execute(f"DELETE FROM {table}")
+        stats.reset()
+        config_store.save({})
+        _reload_runtime(_runtime_config({}))
+        seeded = seed_demo_history(store, reqlog, cost)
+        _audit(request, "demo.reset", detail={"seeded_calls": seeded})
+        return {"ok": True, "seeded_calls": seeded, "revision": config_store.revision()}
 
     @app.get("/v1/usage")
     async def usage(request: Request):
@@ -1962,7 +3199,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
 
     @app.post("/v1/requests/{req_id}/replay")
     async def replay(req_id: str, request: Request):
-        _check_admin(request)
+        _check_admin(request, "operator")
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.get, req_id)
@@ -1971,15 +3208,56 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         endpoint = entry["endpoint"]
         req = entry["request"]
         if endpoint == "/v1/chat/completions":
-            return await _handle_chat(ChatRequest(**req))
+            result = await _handle_chat(ChatRequest(**req))
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
         if endpoint == "/v1/embeddings":
-            return await _handle_embeddings(EmbeddingsRequest(**req))
+            result = await _handle_embeddings(EmbeddingsRequest(**req))
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
+        if endpoint == "/v1/responses":
+            result = await _handle_json_protocol(
+                ResponsesRequest(**req),
+                endpoint=endpoint,
+                allowed_kinds={"responses"},
+                url_attr="responses_url",
+                stream_capable=True,
+            )
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
+        if endpoint == "/v1/images/generations":
+            result = await _handle_json_protocol(
+                ImagesGenerationRequest(**req),
+                endpoint=endpoint,
+                allowed_kinds={"images"},
+                url_attr="images_url",
+            )
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
+        if endpoint == "/v1/rerank":
+            result = await _handle_json_protocol(
+                RerankRequest(**req),
+                endpoint=endpoint,
+                allowed_kinds={"rerank"},
+                url_attr="rerank_url",
+            )
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
+        if endpoint == "/v1/audio/speech":
+            result = await _handle_binary_protocol(
+                SpeechRequest(**req),
+                endpoint=endpoint,
+                allowed_kinds={"speech", "audio"},
+                url_attr="speech_url",
+            )
+            _audit(request, "request.replay", resource=req_id, detail={"endpoint": endpoint})
+            return result
         raise HTTPException(status_code=400, detail=f"cannot replay endpoint: {endpoint}")
 
     @app.post("/v1/replay-lab")
     async def replay_lab(payload: ReplayLabRequest, request: Request):
         """把同一条历史请求依次重放到多个公开模型，并生成对比结果。"""
-        _check_admin(request)
+        _check_admin(request, "operator")
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.get, payload.request_id)
@@ -1992,7 +3270,7 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         base_request = copy.deepcopy(entry["request"])
         original_model = str(base_request.get("model") or "")
         targets: list[str] = []
-        for name in (payload.models or [original_model]):
+        for name in payload.models or [original_model]:
             name = str(name).strip()
             if name and name not in targets:
                 targets.append(name)
@@ -2004,23 +3282,27 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         results: list[dict] = []
         for target_model in targets:
             if target_model not in target_snapshot.models:
-                results.append({
-                    "model": target_model,
-                    "ok": False,
-                    "status_code": 404,
-                    "latency_ms": 0,
-                    "error": f"unknown model: {target_model}",
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": False,
+                        "status_code": 404,
+                        "latency_ms": 0,
+                        "error": f"unknown model: {target_model}",
+                    }
+                )
                 continue
             actual_kind = target_snapshot.model_kinds.get(target_model, "chat")
             if actual_kind != expected_kind:
-                results.append({
-                    "model": target_model,
-                    "ok": False,
-                    "status_code": 400,
-                    "latency_ms": 0,
-                    "error": f"model kind is '{actual_kind}', expected '{expected_kind}'",
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": False,
+                        "status_code": 400,
+                        "latency_ms": 0,
+                        "error": f"model kind is '{actual_kind}', expected '{expected_kind}'",
+                    }
+                )
                 continue
             replay_request = copy.deepcopy(base_request)
             replay_request["model"] = target_model
@@ -2031,59 +3313,78 @@ def create_app(config: str | dict | None = None) -> FastAPI:
             try:
                 if endpoint == "/v1/chat/completions":
                     response = await _handle_chat(
-                        ChatRequest(**replay_request), client_name="replay-lab", snapshot=target_snapshot,
+                        ChatRequest(**replay_request),
+                        client_name="replay-lab",
+                        snapshot=target_snapshot,
                     )
                 else:
                     response = await _handle_embeddings(
-                        EmbeddingsRequest(**replay_request), client_name="replay-lab", snapshot=target_snapshot,
+                        EmbeddingsRequest(**replay_request),
+                        client_name="replay-lab",
+                        snapshot=target_snapshot,
                     )
                 latency_ms = (time.perf_counter() - started) * 1000
                 data, prompt, completion = _response_payload(response, payload.include_response)
                 usage_available = prompt > 0 or completion > 0
-                results.append({
-                    "model": target_model,
-                    "ok": True,
-                    "status_code": int(getattr(response, "status_code", 200)),
-                    "provider": response.headers.get("x-polygate-provider", ""),
-                    "upstream_model": response.headers.get("x-polygate-upstream-model", ""),
-                    "latency_ms": round(latency_ms, 3),
-                    "cost": (
-                        round(compute_cost(prompt, completion, target_snapshot.pricing, target_model), 8)
-                        if usage_available else None
-                    ),
-                    "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
-                    "usage_available": usage_available,
-                    "response": data,
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": True,
+                        "status_code": int(getattr(response, "status_code", 200)),
+                        "provider": response.headers.get("x-polygate-provider", ""),
+                        "upstream_model": response.headers.get("x-polygate-upstream-model", ""),
+                        "latency_ms": round(latency_ms, 3),
+                        "cost": (
+                            round(compute_cost(prompt, completion, target_snapshot.pricing, target_model), 8)
+                            if usage_available
+                            else None
+                        ),
+                        "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+                        "usage_available": usage_available,
+                        "response": data,
+                    }
+                )
             except GatewayError as exc:
-                results.append({
-                    "model": target_model,
-                    "ok": False,
-                    "status_code": exc.status_code,
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 3),
-                    "error": exc.message,
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": False,
+                        "status_code": exc.status_code,
+                        "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+                        "error": exc.message,
+                    }
+                )
             except HTTPException as exc:
-                results.append({
-                    "model": target_model,
-                    "ok": False,
-                    "status_code": int(exc.status_code),
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 3),
-                    "error": str(exc.detail),
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": False,
+                        "status_code": int(exc.status_code),
+                        "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+                        "error": str(exc.detail),
+                    }
+                )
             except Exception as exc:
-                results.append({
-                    "model": target_model,
-                    "ok": False,
-                    "status_code": 500,
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 3),
-                    "error": str(exc)[:500],
-                })
+                results.append(
+                    {
+                        "model": target_model,
+                        "ok": False,
+                        "status_code": 500,
+                        "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+                        "error": str(exc)[:500],
+                    }
+                )
 
         successful = [r for r in results if r.get("ok")]
         fastest = min(successful, key=lambda r: r["latency_ms"])["model"] if successful else None
         priced = [r for r in successful if r.get("cost") is not None]
         cheapest = min(priced, key=lambda r: r["cost"])["model"] if priced else None
+        _audit(
+            request,
+            "request.replay_lab",
+            resource=payload.request_id,
+            detail={"targets": targets, "successful": len(successful)},
+        )
         return {
             "source_request_id": payload.request_id,
             "source_model": original_model,
@@ -2105,7 +3406,11 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         client_name, policy = _resolve_client(request, snapshot)
         requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
         budget_ticket = await _enforce_client(
-            client_name, policy, body.model, snapshot, body.model_dump(exclude_none=True),
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            body.model_dump(exclude_none=True),
         )
         return await _handle_chat(body, client_name, snapshot, budget_ticket, requirements)
 
@@ -2115,10 +3420,87 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         client_name, policy = _resolve_client(request, snapshot)
         requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
         budget_ticket = await _enforce_client(
-            client_name, policy, body.model, snapshot, body.model_dump(exclude_none=True),
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            body.model_dump(exclude_none=True),
             completion_is_relevant=False,
         )
         return await _handle_embeddings(body, client_name, snapshot, budget_ticket, requirements)
+
+    @app.post("/v1/responses")
+    async def responses(body: ResponsesRequest, request: Request):
+        snapshot = state.current
+        client_name, policy = _resolve_client(request, snapshot)
+        requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
+        payload = body.model_dump(exclude_none=True)
+        budget_ticket = await _enforce_client(
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            payload,
+        )
+        return await _handle_json_protocol(
+            body,
+            endpoint="/v1/responses",
+            allowed_kinds={"responses"},
+            url_attr="responses_url",
+            client_name=client_name,
+            snapshot=snapshot,
+            budget_ticket=budget_ticket,
+            requirements=requirements,
+            stream_capable=True,
+        )
+
+    @app.post("/v1/images/generations")
+    async def image_generations(body: ImagesGenerationRequest, request: Request):
+        snapshot = state.current
+        client_name, policy = _resolve_client(request, snapshot)
+        requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
+        budget_ticket = await _enforce_client(
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            body.model_dump(exclude_none=True),
+            completion_is_relevant=False,
+        )
+        return await _handle_json_protocol(
+            body,
+            endpoint="/v1/images/generations",
+            allowed_kinds={"images"},
+            url_attr="images_url",
+            client_name=client_name,
+            snapshot=snapshot,
+            budget_ticket=budget_ticket,
+            requirements=requirements,
+        )
+
+    @app.post("/v1/rerank")
+    async def rerank(body: RerankRequest, request: Request):
+        snapshot = state.current
+        client_name, policy = _resolve_client(request, snapshot)
+        requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
+        budget_ticket = await _enforce_client(
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            body.model_dump(exclude_none=True),
+            completion_is_relevant=False,
+        )
+        return await _handle_json_protocol(
+            body,
+            endpoint="/v1/rerank",
+            allowed_kinds={"rerank"},
+            url_attr="rerank_url",
+            client_name=client_name,
+            snapshot=snapshot,
+            budget_ticket=budget_ticket,
+            requirements=requirements,
+        )
 
     @app.post("/v1/completions")
     async def completions(body: dict, request: Request):
@@ -2136,65 +3518,53 @@ def create_app(config: str | dict | None = None) -> FastAPI:
         chat_req = ChatRequest(**chat_body)
         requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
         budget_ticket = await _enforce_client(
-            client_name, policy, chat_req.model, snapshot, chat_req.model_dump(exclude_none=True),
+            client_name,
+            policy,
+            chat_req.model,
+            snapshot,
+            chat_req.model_dump(exclude_none=True),
         )
         return await _handle_chat(chat_req, client_name, snapshot, budget_ticket, requirements)
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request):
-        snapshot = state.current
-        client_name, policy = _resolve_client(request, snapshot)
-        form = await request.form()
-        model = str(form.get("model") or "")
-        file = form.get("file")
-        if not model or file is None:
-            raise HTTPException(status_code=400, detail="model and file are required")
-        if not hasattr(file, "read"):
-            raise HTTPException(status_code=400, detail="file must be an uploaded file")
-
-        content = await file.read()
-        filename = getattr(file, "filename", None) or "audio.bin"
-        content_type = getattr(file, "content_type", None) or "application/octet-stream"
-        extra = {k: v for k, v in form.items() if k not in ("model", "file")}
-        budget_ticket = await _enforce_client(
-            client_name, policy, model, snapshot,
-            {"model": model, **extra, "file_bytes": len(content)},
-            completion_is_relevant=False,
+        return await _handle_audio_multipart(
+            request,
+            endpoint="/v1/audio/transcriptions",
+            allowed_kinds={"audio"},
+            url_attr="transcriptions_url",
         )
 
-        try:
-            requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
-            cands = snapshot.router.candidates(model, requirements)
-        except Exception:
-            _release_budget_ticket(budget_ticket)
-            raise
-        if not cands:
-            _release_budget_ticket(budget_ticket)
-            if model in snapshot.models and requirements:
-                raise GatewayError(
-                    400,
-                    f"audio model '{model}' has no route supporting required capabilities: "
-                    + ", ".join(sorted(requirements)),
-                    error_type="invalid_request_error",
-                )
-            raise HTTPException(status_code=404, detail=f"unknown model: {model}")
+    @app.post("/v1/audio/translations")
+    async def translations(request: Request):
+        return await _handle_audio_multipart(
+            request,
+            endpoint="/v1/audio/translations",
+            allowed_kinds={"translation", "audio"},
+            url_attr="translations_url",
+        )
 
-        logical_id = uuid.uuid4().hex
-        ctx = {
-            "endpoint": "/v1/audio/transcriptions", "client": client_name,
-            "logical_id": logical_id, "budget_ticket": budget_ticket,
-        }
+    @app.post("/v1/audio/speech")
+    async def speech(body: SpeechRequest, request: Request):
+        snapshot = state.current
+        client_name, policy = _resolve_client(request, snapshot)
+        budget_ticket = await _enforce_client(
+            client_name,
+            policy,
+            body.model,
+            snapshot,
+            body.model_dump(exclude_none=True),
+            completion_is_relevant=False,
+        )
+        return await _handle_binary_protocol(
+            body,
+            endpoint="/v1/audio/speech",
+            allowed_kinds={"speech", "audio"},
+            url_attr="speech_url",
+            client_name=client_name,
+            snapshot=snapshot,
+            budget_ticket=budget_ticket,
+        )
 
-        async def fn(cand: Candidate):
-            return await _forward_transcription(cand, model, content, filename, content_type, extra, ctx)
-
-        try:
-            result = await _try_all(cands, model, fn, snapshot)
-            stats.record_request(model, "ok", client_name)
-            return result
-        except (Exception, asyncio.CancelledError):
-            stats.record_request(model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
-            raise
-
+    configure_otel(app)
     return app
