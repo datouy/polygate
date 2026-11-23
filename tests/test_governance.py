@@ -109,6 +109,45 @@ def test_quota_reserve_and_settle_use_in_memory_counters(tmp_path):
     cost.close()
 
 
+def test_quota_reserve_uses_distributed_counter_when_available():
+    class DistributedLimiter:
+        def __init__(self):
+            self.daily = 0
+            self.keys = []
+
+        def reserve_quota(self, key, **kwargs):
+            self.keys.append((key, kwargs))
+            if self.daily >= kwargs["daily_limit"]:
+                return {
+                    "available": True,
+                    "allowed": False,
+                    "daily": self.daily,
+                    "monthly": self.daily,
+                    "reason": "client daily quota exceeded (1/1)",
+                }
+            self.daily += 1
+            return {"available": True, "allowed": True, "daily": self.daily, "monthly": self.daily, "reason": ""}
+
+    limiter = DistributedLimiter()
+    checker = QuotaChecker(limiter=limiter, store=None, cost=None)
+    policy = ClientPolicy(name="team", daily_calls=1, monthly_calls=10)
+    assert checker.reserve(policy, "team", limiter) is None
+    assert "daily quota" in (checker.reserve(policy, "team", limiter) or "")
+    assert len(limiter.keys) == 2
+    assert limiter.keys[0][1]["daily_key"].startswith("polygate:quota:daily:")
+
+
+def test_quota_reserve_falls_back_when_distributed_store_is_unavailable():
+    class UnavailableLimiter:
+        def reserve_quota(self, _key, **_kwargs):
+            return {"available": False, "allowed": True, "daily": 0, "monthly": 0, "reason": ""}
+
+    checker = QuotaChecker(limiter=UnavailableLimiter(), store=None, cost=None)
+    policy = ClientPolicy(name="team", daily_calls=1, monthly_calls=1)
+    assert checker.reserve(policy, "team", checker._limiter) is None
+    assert "daily quota" in (checker.reserve(policy, "team", checker._limiter) or "")
+
+
 def test_quota_without_store_is_not_blocking():
     checker = QuotaChecker(store=None, cost=None)
     pol = ClientPolicy(name="a", daily_calls=1, monthly_calls=1, monthly_budget=1.0)

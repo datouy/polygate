@@ -31,3 +31,57 @@ def test_redis_rate_limiter_fail_open():
 
     rl = RedisRateLimiter("redis://127.0.0.1:1/0")  # 端口无服务
     assert rl.allow("k", 10.0, 1.0) is True
+    result = rl.reserve_quota(
+        "k",
+        daily_key="polygate:test:daily:k",
+        monthly_key="polygate:test:monthly:k",
+        daily_limit=1,
+        monthly_limit=1,
+        daily_ttl=60,
+        monthly_ttl=60,
+    )
+    assert result["available"] is False
+
+
+@pytest.mark.skipif(not _redis_available(), reason="redis 不可用")
+def test_redis_quota_is_atomic_for_daily_and_monthly_limits():
+    from polygate.redislimiter import RedisRateLimiter
+
+    rl = RedisRateLimiter("redis://127.0.0.1:6379/0")
+    suffix = str(id(object()))
+    daily_key = f"polygate:test:quota:daily:{suffix}"
+    monthly_key = f"polygate:test:quota:monthly:{suffix}"
+    try:
+        first = rl.reserve_quota(
+            "test",
+            daily_key=daily_key,
+            monthly_key=monthly_key,
+            daily_limit=2,
+            monthly_limit=3,
+            daily_ttl=60,
+            monthly_ttl=60,
+        )
+        second = rl.reserve_quota(
+            "test",
+            daily_key=daily_key,
+            monthly_key=monthly_key,
+            daily_limit=2,
+            monthly_limit=3,
+            daily_ttl=60,
+            monthly_ttl=60,
+        )
+        third = rl.reserve_quota(
+            "test",
+            daily_key=daily_key,
+            monthly_key=monthly_key,
+            daily_limit=2,
+            monthly_limit=3,
+            daily_ttl=60,
+            monthly_ttl=60,
+        )
+        assert first["allowed"] and second["allowed"]
+        assert not third["allowed"] and "daily quota" in third["reason"]
+        assert third["daily"] == 2 and third["monthly"] == 2
+    finally:
+        rl._redis.delete(daily_key, monthly_key)
+        rl.close()
