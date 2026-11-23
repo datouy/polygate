@@ -1,16 +1,16 @@
 """令牌桶限流单元测试。"""
 
-import time
-
 from polygate.ratelimit import RateLimiter, TokenBucket
 
 
-def test_token_bucket_burst_and_refill():
+def test_token_bucket_burst_and_refill(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("polygate.ratelimit.time.monotonic", lambda: now[0])
     b = TokenBucket(rate=1000.0, burst=2.0)
     assert b.allow()
     assert b.allow()
     assert not b.allow()          # burst 耗尽
-    time.sleep(0.005)             # 补充 ~5 个 token，但被 burst 封顶为 2
+    now[0] += 0.005               # 补充 ~5 个 token，但被 burst 封顶为 2
     assert b.allow()
 
 
