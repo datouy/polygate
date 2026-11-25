@@ -122,8 +122,19 @@ def test_e2e(tmp_path):
             assert r.status_code == 200
             assert r.json()["choices"][0]["message"]["content"] == "hello world"
 
+            # Validation failures must use the OpenAI error envelope too.
+            invalid = c.post("/v1/chat/completions", json={"model": "mock-chat"})
+            assert invalid.status_code == 422
+            assert invalid.json()["error"]["type"] == "invalid_request_error"
+            assert invalid.json()["error"]["param"] == "messages"
+            assert "detail" not in invalid.json()
+            assert invalid.headers["X-Request-ID"]
+
             # 未知模型
-            assert c.post("/v1/chat/completions", json={"model": "nope", "messages": []}).status_code == 404
+            assert c.post(
+                "/v1/chat/completions",
+                json={"model": "nope", "messages": [{"role": "user", "content": "hi"}]},
+            ).status_code == 404
 
             # 流式透传
             with c.stream(
@@ -155,6 +166,9 @@ def test_e2e(tmp_path):
             assert "polygate_sqlite_writes_total" in r.text
             assert "polygate_sqlite_failed_writes_total" in r.text
             assert "polygate_sqlite_flush_timeouts_total" in r.text
+            assert "polygate_sqlite_database_bytes" in r.text
+            assert "polygate_sqlite_wal_bytes" in r.text
+            assert "polygate_sqlite_disk_free_bytes" in r.text
 
             # 成本记账
             costs = c.get("/v1/costs").json()
@@ -163,6 +177,12 @@ def test_e2e(tmp_path):
             # 状态（熔断/限流）
             st = c.get("/v1/status").json()
             assert st["providers"]["mock"]["state"] == "closed"
+            assert st["quota_backend"]["backend"] == "memory"
+            assert st["billing_period"]["timezone"] == "Asia/Shanghai"
+            assert st["storage_health"]["database_bytes"] > 0
+            assert st["storage_health"]["disk_total_bytes"] > 0
+            assert "writer" in st["storage_health"]
+            assert "retention" in st
 
             # 用量统计（含持久化）
             u = c.get("/v1/usage").json()
@@ -174,6 +194,18 @@ def test_e2e(tmp_path):
             # 请求日志与重放
             reqs = c.get("/v1/requests").json()
             assert len(reqs) >= 4
+            stream_rows = [
+                c.get(f"/v1/requests/{item['req_id']}").json() for item in reqs
+            ]
+            stream_rows = [row for row in stream_rows if (row.get("request") or {}).get("stream")]
+            assert stream_rows
+            assert all(0 <= row["latency_ms"] < 60_000 for row in stream_rows)
+            duration_sums = [
+                float(line.rsplit(" ", 1)[1])
+                for line in c.get("/metrics").text.splitlines()
+                if line.startswith("polygate_request_duration_seconds_sum")
+            ]
+            assert duration_sums and all(value < 60 for value in duration_sums)
 
             # 重放一个非流式 chat 请求
             chat_req = None

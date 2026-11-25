@@ -46,3 +46,15 @@ class RateLimiter:
                 bucket = TokenBucket(rate, burst)
                 self._buckets[key] = bucket
         return bucket.allow()
+
+    def health_snapshot(self) -> dict:
+        return {
+            "backend": "memory",
+            "available": True,
+            "degraded_since": None,
+            "degraded_seconds": 0.0,
+            "failures": 0,
+            "last_success": None,
+            "last_error": "",
+            "buckets": len(self._buckets),
+        }

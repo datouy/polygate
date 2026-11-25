@@ -95,6 +95,7 @@ def create_backup(
     *,
     include_master_key: bool = False,
     master_key_source: str | Path | None = None,
+    allow_unversioned: bool = False,
 ) -> dict[str, Any]:
     """Create a consistent SQLite snapshot and checksummed manifest."""
     source_path = Path(db_path).expanduser().resolve()
@@ -120,7 +121,7 @@ def create_backup(
         source.backup(destination)
         _integrity_check(destination)
         versions = schema_versions(destination)
-        if not versions:
+        if not versions and not allow_unversioned:
             raise BackupError("database has no schema_migrations; start polygate once before backing up")
         _checkpoint_close(destination)
         destination = None

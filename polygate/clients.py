@@ -20,8 +20,10 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from .budget import BudgetLedger, estimate_cost_upper_bound
+from .budget import BudgetLedger, estimate_cost_upper_bound, has_positive_pricing
 
 
 @dataclass
@@ -59,6 +61,7 @@ def parse_client_keys(auth_cfg: dict | None) -> dict[str, ClientPolicy]:
     items = (auth_cfg or {}).get("client_keys") or []
     if not isinstance(items, list):
         return out
+
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -81,39 +84,44 @@ def parse_client_keys(auth_cfg: dict | None) -> dict[str, ClientPolicy]:
     return out
 
 
-def _day_start_ts(now: float | None = None) -> float:
-    """今天 0 点（本地时间）的时间戳。"""
-    t = time.localtime(now)
-    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, t.tm_wday, t.tm_yday, t.tm_isdst))
+def _billing_zone(name: str) -> ZoneInfo:
+    return ZoneInfo(str(name or "Asia/Shanghai"))
 
 
-def _month_start_ts(now: float | None = None) -> float:
-    """本月 1 日 0 点（本地时间）的时间戳。"""
-    t = time.localtime(now)
-    return time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, t.tm_wday, t.tm_yday, t.tm_isdst))
+def _day_start_ts(now: float | None = None, timezone: str = "Asia/Shanghai") -> float:
+    """Return the current billing day's midnight in the configured timezone."""
+    local = datetime.fromtimestamp(time.time() if now is None else float(now), _billing_zone(timezone))
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def _quota_keys(client: str, now: float | None = None) -> tuple[str, str, int, int]:
-    current = time.localtime(now)
-    day_key = f"polygate:quota:daily:{current.tm_year:04d}-{current.tm_mon:02d}-{current.tm_mday:02d}:{client}"
-    month_key = f"polygate:quota:monthly:{current.tm_year:04d}-{current.tm_mon:02d}:{client}"
-    next_day = time.mktime(
-        (
-            current.tm_year,
-            current.tm_mon,
-            current.tm_mday + 1,
-            0,
-            0,
-            0,
-            current.tm_wday + 1,
-            current.tm_yday + 1,
-            -1,
-        )
+def _month_start_ts(now: float | None = None, timezone: str = "Asia/Shanghai") -> float:
+    """Return the current billing month's first midnight in the timezone."""
+    local = datetime.fromtimestamp(time.time() if now is None else float(now), _billing_zone(timezone))
+    return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _quota_keys(
+    client: str,
+    now: float | None = None,
+    timezone: str = "Asia/Shanghai",
+) -> tuple[str, str, int, int]:
+    current = datetime.fromtimestamp(
+        time.time() if now is None else float(now),
+        _billing_zone(timezone),
     )
-    if current.tm_mon == 12:
-        next_month = time.mktime((current.tm_year + 1, 1, 1, 0, 0, 0, 0, 1, -1))
+    day_key = f"polygate:quota:daily:{current:%Y-%m-%d}:{client}"
+    month_key = f"polygate:quota:monthly:{current:%Y-%m}:{client}"
+    next_day_local = (current + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if current.month == 12:
+        next_month_local = current.replace(
+            year=current.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
     else:
-        next_month = time.mktime((current.tm_year, current.tm_mon + 1, 1, 0, 0, 0, 0, 1, -1))
+        next_month_local = current.replace(
+            month=current.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+    next_day = next_day_local.timestamp()
+    next_month = next_month_local.timestamp()
     now_ts = time.time() if now is None else float(now)
     return day_key, month_key, max(60, int(next_day - now_ts + 60)), max(300, int(next_month - now_ts + 300))
 
@@ -126,11 +134,20 @@ class QuotaChecker:
     明确标注，避免运营误以为配额生效。
     """
 
-    def __init__(self, limiter=None, store=None, cost=None, budget: BudgetLedger | None = None):
+    def __init__(
+        self,
+        limiter=None,
+        store=None,
+        cost=None,
+        budget: BudgetLedger | None = None,
+        billing_timezone: str = "Asia/Shanghai",
+    ):
         self._limiter = limiter
         self._store = store
         self._cost = cost
         self._budget = budget
+        self._billing_timezone = str(billing_timezone or "Asia/Shanghai")
+        _billing_zone(self._billing_timezone)
         self._usage_lock = threading.Lock()
         self._usage_cache: dict[str, dict] = {}
 
@@ -140,8 +157,8 @@ class QuotaChecker:
         日/月调用次数的进程内缓存不是跨进程原子计数器；预算则另走
         :class:`BudgetLedger`，通过共享 SQLite 租约保证跨进程预占原子性。
         """
-        day = _day_start_ts()
-        month = _month_start_ts()
+        day = _day_start_ts(timezone=self._billing_timezone)
+        month = _month_start_ts(timezone=self._billing_timezone)
         if not refresh:
             with self._usage_lock:
                 cached = self._usage_cache.get(client)
@@ -173,7 +190,9 @@ class QuotaChecker:
         limiter = limiter if limiter is not None else self._limiter
         reserve_quota = getattr(limiter, "reserve_quota", None)
         if (policy.daily_calls > 0 or policy.monthly_calls > 0) and callable(reserve_quota):
-            daily_key, monthly_key, daily_ttl, monthly_ttl = _quota_keys(client)
+            daily_key, monthly_key, daily_ttl, monthly_ttl = _quota_keys(
+                client, timezone=self._billing_timezone
+            )
             result = reserve_quota(
                 f"client:{client}",
                 daily_key=daily_key,
@@ -212,6 +231,7 @@ class QuotaChecker:
         settings: dict | None,
         *,
         completion_is_relevant: bool = True,
+        logical_id: str = "",
     ) -> tuple[str | None, dict | None, dict]:
         """按成本上限预占预算；返回 (拒绝原因, ticket, 当前用量)。"""
         if self._budget is None or policy is None or not policy.monthly_budget or policy.monthly_budget <= 0:
@@ -225,10 +245,17 @@ class QuotaChecker:
             bytes_per_token=float(cfg.get("bytes_per_token", 2.0)),
             completion_is_relevant=completion_is_relevant,
         )
-        period = _month_start_ts()
+        period = _month_start_ts(timezone=self._billing_timezone)
         baseline = self._cost.spend_since(client=client, since=period) if self._cost is not None else 0.0
         if estimate <= 0:
             info = self._budget.usage(client, period, baseline)
+            if str(cfg.get("mode", "strict")) == "strict" and not has_positive_pricing(pricing, model):
+                info["unpriced"] = True
+                return (
+                    f"pricing unavailable for budgeted model '{model}'",
+                    None,
+                    info,
+                )
             return None, None, info
         reservation = self._budget.reserve(
             client=client,
@@ -237,6 +264,7 @@ class QuotaChecker:
             reserved_cost=estimate,
             baseline_cost=baseline,
             ttl_seconds=float(cfg.get("reservation_ttl", 900.0)),
+            logical_id=logical_id,
         )
         info = {
             "used": reservation.used,
@@ -252,19 +280,49 @@ class QuotaChecker:
                 "id": reservation.lease.id,
                 "reserved": reservation.lease.reserved_cost,
                 "expires_at": reservation.lease.expires_at,
+                "logical_id": logical_id,
+                "estimate": estimate,
+                "mode": str(cfg.get("mode", "strict")),
             },
             info,
         )
 
-    def settle_budget(self, ticket: dict | None, actual_cost: float) -> None:
+    def bind_budget_attempt(self, ticket: dict | None, *, req_id: str, provider: str) -> None:
+        if self._budget is None or not ticket or not req_id:
+            return
+        self._budget.bind_attempt(
+            str(ticket.get("id") or ""),
+            logical_id=str(ticket.get("logical_id") or ""),
+            req_id=req_id,
+            provider=provider,
+        )
+
+    def settle_budget(
+        self,
+        ticket: dict | None,
+        actual_cost: float,
+        *,
+        source: str = "actual",
+        req_id: str = "",
+    ) -> None:
         if self._budget is None or not ticket:
             return
-        self._budget.settle(str(ticket.get("id") or ""), max(0.0, float(actual_cost)))
+        self._budget.settle(
+            str(ticket.get("id") or ""),
+            max(0.0, float(actual_cost)),
+            source=source,
+            req_id=req_id,
+        )
 
     def release_budget(self, ticket: dict | None, actual_cost: float = 0.0) -> None:
         if self._budget is None or not ticket:
             return
-        self._budget.settle(str(ticket.get("id") or ""), max(0.0, float(actual_cost)), released=True)
+        self._budget.settle(
+            str(ticket.get("id") or ""),
+            max(0.0, float(actual_cost)),
+            released=True,
+            source="release",
+        )
 
     def settle_cost(self, client: str, amount: float) -> None:
         if not client or amount <= 0:
@@ -319,7 +377,7 @@ class QuotaChecker:
         if self._cost is None:
             return None
         if self._budget is not None:
-            period = _month_start_ts()
+            period = _month_start_ts(timezone=self._billing_timezone)
             baseline = self._cost.spend_since(client=client, since=period)
             used = self._budget.usage(client, period, baseline)["used"]
             if used >= policy.monthly_budget:
@@ -360,13 +418,15 @@ class QuotaChecker:
             }
         if self._cost is not None and policy.monthly_budget:
             if self._budget is not None:
-                period = _month_start_ts()
+                period = _month_start_ts(timezone=self._billing_timezone)
                 baseline = self._cost.spend_since(client=client, since=period)
                 budget = self._budget.usage(client, period, baseline)
                 out["monthly_budget"] = {
                     "used": round(budget["used"], 6),
                     "settled": round(budget["settled"], 6),
                     "reserved": round(budget["reserved"], 6),
+                    "actual": round(budget["used"] - budget["reserved"], 6),
+                    "overage": round(max(0.0, budget["used"] - policy.monthly_budget), 6),
                     "limit": policy.monthly_budget,
                 }
             else:
@@ -375,3 +435,10 @@ class QuotaChecker:
                     "limit": policy.monthly_budget,
                 }
         return out
+
+    def billing_period(self) -> dict:
+        return {
+            "timezone": self._billing_timezone,
+            "day_start": _day_start_ts(timezone=self._billing_timezone),
+            "month_start": _month_start_ts(timezone=self._billing_timezone),
+        }

@@ -24,7 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
 otel = ["opentelemetry-instrumentation-fastapi>=0.52b0"]
-dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10"]
+dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10", "openai>=2.0,<3"]
 
 [project.urls]
 Homepage = "https://github.com/datouy/polygate"

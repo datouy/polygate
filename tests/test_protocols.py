@@ -92,3 +92,11 @@ def test_extended_openai_protocols_use_real_gateway_paths():
             "/v1/audio/translations",
             "/v1/rerank",
         }.issubset(endpoints)
+        response_states = set()
+        for item in request_log:
+            if item["endpoint"] == "/v1/responses":
+                detail = client.get(f"/v1/requests/{item['req_id']}", headers=headers).json()
+                state = (detail.get("response") or {}).get("terminal_state")
+                if state:
+                    response_states.add(state)
+        assert "done" in response_states

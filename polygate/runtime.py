@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .alerts import Alerter
 from .circuit import CircuitBreaker, KeyBreaker
@@ -66,6 +67,27 @@ def build(cfg: dict):
             rate_limits[name] = (float(rl.get("rate", 10.0)), float(rl.get("burst", 10.0)))
 
     pricing = cfg.get("pricing") or {}
+    if not isinstance(pricing, dict):
+        raise ValueError("pricing must be an object keyed by model name")
+    for model_name, entry in pricing.items():
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError("pricing model names must be non-empty strings")
+        if not isinstance(entry, dict):
+            raise ValueError(f"pricing.{model_name} must be an object")
+        for field_name in ("input", "output"):
+            raw_value = entry.get(field_name, 0)
+            if raw_value is None or raw_value == "":
+                raw_value = 0
+            try:
+                price = float(raw_value)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"pricing.{model_name}.{field_name} must be a finite non-negative number"
+                ) from None
+            if not math.isfinite(price) or price < 0:
+                raise ValueError(
+                    f"pricing.{model_name}.{field_name} must be a finite non-negative number"
+                )
     return providers, models, model_kinds, rate_limits, pricing
 
 
@@ -113,6 +135,7 @@ class RuntimeState:
         total_timeout: float
         max_attempts: int
         retry_backoff: float
+        billing_timezone: str
 
     def __init__(self, cfg: dict, managed_client_keys: list[ManagedClientKey] | None = None):
         self._redis_cfg_signature: object = object()
@@ -134,8 +157,12 @@ class RuntimeState:
         raw_budget = cfg.get("budget") or {}
         if not isinstance(raw_budget, dict):
             raise ValueError("budget must be an object")
+        budget_mode = str(raw_budget.get("mode", "strict")).strip().lower()
+        if budget_mode not in {"strict", "advisory"}:
+            raise ValueError("budget.mode must be 'strict' or 'advisory'")
         try:
             budget = {
+                "mode": budget_mode,
                 "default_max_output_tokens": int(raw_budget.get("default_max_output_tokens", 4096)),
                 "bytes_per_token": float(raw_budget.get("bytes_per_token", 2.0)),
                 "reservation_ttl": float(raw_budget.get("reservation_ttl", 900.0)),
@@ -236,6 +263,14 @@ class RuntimeState:
         retry_backoff = float(limits.get("retry_backoff", 0.15))
         if total_timeout <= 0 or max_attempts <= 0 or retry_backoff < 0:
             raise ValueError("limits.total_timeout/max_attempts must be positive; retry_backoff >= 0")
+        billing = cfg.get("billing") or {}
+        if not isinstance(billing, dict):
+            raise ValueError("billing must be an object")
+        billing_timezone = str(billing.get("timezone", "Asia/Shanghai")).strip()
+        try:
+            ZoneInfo(billing_timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("billing.timezone must be a valid IANA timezone") from None
         # Publishing this single reference is the only mutation visible to
         # requests.  A failed build above leaves the previous snapshot intact.
         self.current = self.Snapshot(
@@ -247,6 +282,7 @@ class RuntimeState:
             alerter=alerter, limiter=limiter, stream_include_usage=stream_include_usage,
             log_retention_days=log_retention_days, total_timeout=total_timeout,
             max_attempts=max_attempts, retry_backoff=retry_backoff,
+            billing_timezone=billing_timezone,
         )
 
     def editable(self) -> dict:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import threading
 import time
@@ -18,7 +20,12 @@ CREATE TABLE IF NOT EXISTS costs (
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cost REAL NOT NULL DEFAULT 0,
-    client TEXT NOT NULL DEFAULT ''
+    client TEXT NOT NULL DEFAULT '',
+    req_id TEXT NOT NULL DEFAULT '',
+    logical_id TEXT NOT NULL DEFAULT '',
+    lease_id TEXT NOT NULL DEFAULT '',
+    cost_source TEXT NOT NULL DEFAULT 'legacy_unlinked',
+    pricing_revision TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_costs_key ON costs(key_label);
 CREATE INDEX IF NOT EXISTS idx_costs_ts ON costs(ts);
@@ -34,6 +41,16 @@ def compute_cost(prompt_tokens: int, completion_tokens: int, pricing: dict, mode
     in_price = float(p.get("input", 0) or 0) / 1_000_000
     out_price = float(p.get("output", 0) or 0) / 1_000_000
     return prompt_tokens * in_price + completion_tokens * out_price
+
+
+def pricing_revision(pricing: dict, model: str) -> str:
+    """Return a stable identifier for the pricing entry used by one charge."""
+    entry = pricing.get(model) or pricing.get("*") or {}
+    try:
+        raw = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except (TypeError, ValueError):
+        raw = repr(entry)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class CostTracker:
@@ -55,27 +72,51 @@ class CostTracker:
             self._conn,
             "cost",
             SCHEMA_VERSIONS["cost"],
-            "cost records with client attribution",
+    "cost records linked to request attempts and budget leases",
         )
 
     def _migrate(self) -> None:
-        """为旧库补齐 client 列。"""
+        """Add correlation columns without rewriting existing cost rows."""
         with self._lock:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(costs)")}
             if "client" not in cols:
                 self._conn.execute("ALTER TABLE costs ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+            for column in ("req_id", "logical_id", "lease_id", "pricing_revision"):
+                if column not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE costs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                    )
+            if "cost_source" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE costs ADD COLUMN cost_source TEXT NOT NULL "
+                    "DEFAULT 'legacy_unlinked'"
+                )
             try:
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_client_ts ON costs(client, ts)")
+                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_req_id ON costs(req_id)")
+                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_logical_id ON costs(logical_id)")
+                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_lease_id ON costs(lease_id)")
             except Exception:
                 pass
             self._conn.commit()
 
     def add(
         self, key_label: str, model: str, prompt: int, completion: int, cost: float,
-        client: str = "", *, ts: float | None = None,
+        client: str = "", *, ts: float | None = None, req_id: str = "",
+        logical_id: str = "", lease_id: str = "", cost_source: str = "actual",
+        pricing_revision: str = "",
     ) -> None:
-        sql = "INSERT INTO costs(ts,key_label,model,prompt_tokens,completion_tokens,cost,client) VALUES(?,?,?,?,?,?,?)"
-        params = (float(ts if ts is not None else time.time()), key_label, model, int(prompt), int(completion), float(cost), client or "")
+        source = cost_source if cost_source in {"actual", "estimated", "unreported_usage", "legacy_unlinked"} else "unreported_usage"
+        sql = (
+            "INSERT INTO costs(ts,key_label,model,prompt_tokens,completion_tokens,cost,client,"
+            "req_id,logical_id,lease_id,cost_source,pricing_revision) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+        )
+        params = (
+            float(ts if ts is not None else time.time()), key_label, model, int(prompt),
+            int(completion), float(cost), client or "", req_id or "", logical_id or "",
+            lease_id or "", source, pricing_revision or "",
+        )
         if self._writer is not None:
             self._writer.enqueue(sql, params)
             return
@@ -115,6 +156,10 @@ class CostTracker:
             "FROM costs WHERE ts >= ? GROUP BY model ORDER BY SUM(cost) DESC"
         )
         total_sql = "SELECT COALESCE(SUM(cost),0) FROM costs WHERE ts >= ?"
+        by_source_sql = (
+            "SELECT cost_source, COUNT(*), COALESCE(SUM(cost),0) "
+            "FROM costs WHERE ts >= ? GROUP BY cost_source ORDER BY cost_source"
+        )
         by_client_sql = (
             "SELECT client, SUM(cost), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*) "
             "FROM costs WHERE ts >= ? GROUP BY client ORDER BY SUM(cost) DESC"
@@ -125,12 +170,14 @@ class CostTracker:
             by_model = self._writer.query(by_model_sql, params)
             total = self._writer.query_one(total_sql, params)[0]
             by_client = self._writer.query(by_client_sql, params)
+            by_source = self._writer.query(by_source_sql, params)
         else:
             with self._lock:
                 by_key = self._conn.execute(by_key_sql, params).fetchall()
                 by_model = self._conn.execute(by_model_sql, params).fetchall()
                 total = self._conn.execute(total_sql, params).fetchone()[0]
                 by_client = self._conn.execute(by_client_sql, params).fetchall()
+                by_source = self._conn.execute(by_source_sql, params).fetchall()
         return {
             "scope": "rolling",
             "window_days": 30,
@@ -164,6 +211,105 @@ class CostTracker:
                     "calls": r[4],
                 }
                 for r in by_client
+            ],
+            "by_source": [
+                {"source": r[0], "calls": r[1], "cost": round(r[2], 6)}
+                for r in by_source
+            ],
+        }
+
+    def reconcile(self, since: float | None = None) -> dict:
+        """Join request attempts, costs and budget leases and report gaps."""
+        cost_filter = ""
+        request_filter = ""
+        since_params: tuple = ()
+        if since is not None:
+            cost_filter = " AND ts >= ?"
+            request_filter = " AND ts >= ?"
+            since_params = (float(since),)
+
+        def query(sql: str, values: tuple = ()) -> list[tuple]:
+            if self._writer is not None:
+                return self._writer.query(sql, values)
+            with self._lock:
+                return self._conn.execute(sql, values).fetchall()
+
+        def scalar(sql: str, values: tuple = ()) -> float:
+            rows = query(sql, values)
+            return float(rows[0][0] or 0) if rows else 0.0
+
+        has_requests = bool(query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests'"))
+        has_leases = bool(query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budget_leases'"))
+        linked_cost = scalar(
+            "SELECT COALESCE(SUM(cost),0) FROM costs WHERE lease_id != ''" + cost_filter,
+            since_params,
+        )
+        cost_total = scalar("SELECT COALESCE(SUM(cost),0) FROM costs WHERE 1=1" + cost_filter, since_params)
+
+        missing_request = 0
+        requests_without_cost = 0
+        if has_requests:
+            missing_request = int(scalar(
+                "SELECT COUNT(*) FROM costs c WHERE c.req_id != '' AND NOT EXISTS "
+                "(SELECT 1 FROM requests r WHERE r.req_id=c.req_id)"
+                + cost_filter.replace("ts", "c.ts"),
+                since_params,
+            ))
+            requests_without_cost = int(scalar(
+                "SELECT COUNT(*) FROM requests r WHERE r.status='ok' AND NOT EXISTS "
+                "(SELECT 1 FROM costs c WHERE c.req_id=r.req_id)"
+                + request_filter.replace("ts", "r.ts"),
+                since_params,
+            ))
+
+        settled_leases = 0.0
+        leases_without_cost = 0
+        duplicate_settlements = 0
+        if has_leases:
+            lease_time = " AND settled_at >= ?" if since is not None else ""
+            settled_leases = scalar(
+                "SELECT COALESCE(SUM(actual_cost),0) FROM budget_leases "
+                "WHERE state='settled'" + lease_time,
+                since_params,
+            )
+            leases_without_cost = int(scalar(
+                "SELECT COUNT(*) FROM budget_leases l WHERE l.state='settled' "
+                "AND l.actual_cost>0 AND NOT EXISTS "
+                "(SELECT 1 FROM costs c WHERE c.lease_id=l.id)"
+                + lease_time.replace("settled_at", "l.settled_at"),
+                since_params,
+            ))
+            if query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budget_events'"):
+                duplicate_settlements = int(scalar(
+                    "SELECT COALESCE(SUM(n-1),0) FROM (SELECT lease_id,COUNT(*) n "
+                    "FROM budget_events WHERE event_type IN ('settled','released') "
+                    "GROUP BY lease_id HAVING COUNT(*)>1)"
+                ))
+
+        sources = query(
+            "SELECT cost_source,COUNT(*),COALESCE(SUM(cost),0) FROM costs "
+            "WHERE 1=1" + cost_filter + " GROUP BY cost_source",
+            since_params,
+        )
+        delta = round(linked_cost - settled_leases, 9)
+        return {
+            "ok": (
+                missing_request == 0
+                and requests_without_cost == 0
+                and leases_without_cost == 0
+                and duplicate_settlements == 0
+                and abs(delta) < 1e-6
+            ),
+            "cost_total": round(cost_total, 9),
+            "linked_cost_total": round(linked_cost, 9),
+            "settled_lease_total": round(settled_leases, 9),
+            "unexplained_delta": delta,
+            "missing_request_rows": missing_request,
+            "successful_requests_without_cost": requests_without_cost,
+            "settled_leases_without_cost": leases_without_cost,
+            "duplicate_settlements": duplicate_settlements,
+            "by_source": [
+                {"source": row[0], "rows": row[1], "cost": round(row[2], 9)} for row in sources
             ],
         }
 

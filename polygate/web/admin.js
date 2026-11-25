@@ -89,6 +89,14 @@
     return value == null ? "—" : `${Number(value).toFixed(value < 10 ? 1 : 0)} ms`;
   }
 
+  function formatBytes(value) {
+    const number = Number(value || 0);
+    if (!Number.isFinite(number) || number <= 0) return "0 B";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const index = Math.min(units.length - 1, Math.floor(Math.log(number) / Math.log(1024)));
+    return `${(number / (1024 ** index)).toFixed(index ? 2 : 0)} ${units[index]}`;
+  }
+
   function formatTimestamp(value) {
     if (!value) return "—";
     const date = new Date(Number(value) * 1000);
@@ -411,6 +419,21 @@
     });
     if (Object.keys(usage?.models || {}).length === 0 && status) {
       items.push({ kind: "warn", title: "请求", detail: "本次运行尚无请求", href: "#requests" });
+    }
+    if (status?.quota_backend?.available === false) {
+      items.push({ kind: "error", title: "配额后端", detail: "Redis 已降级，跨进程配额可能漂移", href: "#diagnostics" });
+    }
+    if (status?.retention?.last_error) {
+      items.push({ kind: "error", title: "日志保留", detail: "维护任务失败，请求正文可能继续增长", href: "#diagnostics" });
+    }
+    const diskUsed = Number(status?.storage_health?.disk_used_ratio || 0);
+    if (diskUsed >= 0.8) {
+      items.push({
+        kind: diskUsed >= 0.9 ? "error" : "warn",
+        title: "SQLite 磁盘",
+        detail: `磁盘使用 ${(diskUsed * 100).toFixed(1)}%`,
+        href: "#diagnostics",
+      });
     }
     return items;
   }
@@ -1044,13 +1067,57 @@
     };
   }
 
+  function renderRuntimeHealth(status) {
+    const target = $("#runtime-health");
+    if (!target) return;
+    if (!status) {
+      target.innerHTML = '<div class="detail-item"><span>状态</span><strong>不可用</strong></div>';
+      return;
+    }
+    const storage = status.storage_health || {};
+    const quota = status.quota_backend || {};
+    const retention = status.retention || {};
+    const billing = status.billing_period || {};
+    const upgrade = status.schema_upgrade;
+    const items = [
+      { label: "SQLite", value: `${formatBytes(storage.database_bytes)} · WAL ${formatBytes(storage.wal_bytes)}` },
+      { label: "磁盘", value: `${formatBytes(storage.disk_free_bytes)} 可用 · 已用 ${(Number(storage.disk_used_ratio || 0) * 100).toFixed(1)}%` },
+      { label: "写队列", value: `${formatInteger(storage.writer?.queued)} 排队 · ${formatInteger(storage.writer?.dropped)} 丢弃 · ${formatInteger(storage.writer?.failed)} 失败` },
+      { label: "配额后端", value: `${quota.backend || "unknown"} · ${quota.available === false ? `降级 ${formatDuration(quota.degraded_seconds)}` : "可用"}` },
+      { label: "计费周期", value: `${billing.timezone || "—"} · 本月自 ${formatTimestamp(billing.month_start)}` },
+      { label: "日志保留", value: retention.enabled ? `上次 ${formatTimestamp(retention.last_run_at)} · 清正文 ${formatInteger(retention.request_bodies_expired)} 条` : "未启用正文过期" },
+    ];
+    items.push({
+      label: "升级备份",
+      value: upgrade?.verified ? `已校验 · ${upgrade.backup_dir}` : "本次启动无需迁移",
+    });
+    if (retention.last_error) items.push({ label: "保留错误", value: retention.last_error });
+    target.innerHTML = items.map((item) => (
+      `<div class="detail-item"><span>${escapeHtml(item.label)}</span><strong class="mono">${escapeHtml(item.value)}</strong></div>`
+    )).join("");
+    state.uiState.diagnostics = {
+      ...(state.uiState.diagnostics || {}),
+      runtime: {
+        quota_backend: quota.backend || null,
+        quota_available: quota.available !== false,
+        retention_enabled: Boolean(retention.enabled),
+        retention_error: Boolean(retention.last_error),
+        disk_used_ratio: Number(storage.disk_used_ratio || 0),
+        migration_backup_verified: Boolean(upgrade?.verified),
+      },
+    };
+  }
+
   async function loadDiagnostics() {
     setConnection("pending", "同步中");
-    const [result, configResult] = await Promise.all([
+    const [result, configResult, statusResult] = await Promise.all([
       safe(api("/v1/compatibility")),
       safe(api("/v1/config")),
+      safe(api("/v1/status")),
     ]);
     if (configResult.ok) state.config = configResult.data;
+    if (statusResult.ok) state.status = statusResult.data;
+    renderRuntimeHealth(statusResult.data);
     if (result.ok) renderCompatibility(result.data);
     else {
       $("#compat-body").innerHTML = `<tr><td colspan="6" class="empty">${escapeHtml(problemText(result.error))}</td></tr>`;
@@ -1349,6 +1416,7 @@
         </tr>`;
     }).join("") : '<tr><td colspan="5" class="empty">暂无 Provider</td></tr>';
     const budget = config.budget || {};
+    $("#budget-mode").value = budget.mode || "strict";
     $("#budget-max-output").value = budget.default_max_output_tokens ?? 4096;
     $("#budget-bytes-token").value = budget.bytes_per_token ?? 2;
     $("#budget-ttl").value = budget.reservation_ttl ?? 900;
@@ -1359,7 +1427,7 @@
     } else {
       $("#client-keys-body").innerHTML = `<tr><td colspan="7" class="empty">${escapeHtml(problemText(keysResult.error))}</td></tr>`;
     }
-    $$("#budget-form input").forEach((input) => { input.disabled = !canManage(); });
+    $$("#budget-form input, #budget-form select").forEach((input) => { input.disabled = !canManage(); });
     state.uiState.settings = {
       providers: providers.length,
       client_keys: state.clientKeys.length,
@@ -1638,6 +1706,7 @@
   async function saveBudget(event) {
     event.preventDefault();
     const budget = {
+      mode: $("#budget-mode").value,
       default_max_output_tokens: Number($("#budget-max-output").value),
       bytes_per_token: Number($("#budget-bytes-token").value),
       reservation_ttl: Number($("#budget-ttl").value),

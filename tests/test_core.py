@@ -149,6 +149,52 @@ def test_limits_parsing_and_validation():
         )
 
 
+def test_billing_period_uses_configured_iana_timezone():
+    from datetime import datetime, timezone
+
+    from polygate.clients import _month_start_ts
+
+    utc_june_start = datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp()
+    shanghai_may_start = datetime(2026, 5, 31, 16, tzinfo=timezone.utc).timestamp()
+    assert _month_start_ts(utc_june_start, timezone="UTC") == utc_june_start
+    assert _month_start_ts(utc_june_start, timezone="Asia/Shanghai") == shanghai_may_start
+
+
+def test_runtime_rejects_invalid_billing_timezone():
+    from polygate.runtime import RuntimeState
+
+    with pytest.raises(ValueError, match="billing.timezone"):
+        RuntimeState(
+            {
+                "providers": {},
+                "models": [],
+                "billing": {"timezone": "Mars/Olympus"},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        {"input": -1, "output": 8},
+        {"input": 2, "output": float("nan")},
+        {"input": float("inf"), "output": 8},
+        {"input": "not-a-number", "output": 8},
+    ],
+)
+def test_runtime_rejects_negative_or_nonfinite_pricing(price):
+    from polygate.runtime import RuntimeState
+
+    with pytest.raises(ValueError, match=r"pricing\."):
+        RuntimeState(
+            {
+                "providers": {},
+                "models": [],
+                "pricing": {"model-a": price},
+            }
+        )
+
+
 def test_retry_after_seconds():
     from polygate.server import _retry_after_seconds
 

@@ -144,6 +144,19 @@ def test_config_validate_diff_and_revision_conflict():
         assert stale.status_code == 409
 
 
+def test_budget_mode_can_be_saved_and_invalid_mode_is_rejected():
+    app = create_app(_cfg())
+    with TestClient(app) as c:
+        saved = c.put("/v1/config", json={"budget": {"mode": "advisory"}})
+        assert saved.status_code == 200, saved.text
+        budget = c.get("/v1/config").json()["budget"]
+        assert budget["mode"] == "advisory"
+
+        rejected = c.put("/v1/config", json={"budget": {"mode": "unknown"}})
+        assert rejected.status_code == 422
+        assert rejected.json()["error"]["type"] == "invalid_request_error"
+
+
 def test_config_rejects_invalid_typed_patch():
     app = create_app(_cfg())
     with TestClient(app) as c:

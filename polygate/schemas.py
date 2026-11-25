@@ -12,7 +12,10 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     model: str
-    messages: list[dict] = Field(default_factory=list)
+    # OpenAI-compatible chat requests require at least one message.  Keeping
+    # this as a normal list preserves passthrough fields while rejecting a
+    # request before it consumes quota or reaches an upstream provider.
+    messages: list[dict] = Field(min_length=1)
     stream: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
@@ -227,6 +230,7 @@ class ModelPatch(BaseModel):
 class BudgetPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["strict", "advisory"] | None = None
     default_max_output_tokens: int | None = Field(default=None, gt=0)
     bytes_per_token: float | None = Field(default=None, gt=0)
     reservation_ttl: float | None = Field(default=None, gt=0)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 _TOKEN_BUCKET_SCRIPT = """
@@ -69,13 +70,49 @@ class RedisRateLimiter:
         )
         self._script = self._redis.register_script(_TOKEN_BUCKET_SCRIPT)
         self._quota_script = self._redis.register_script(_QUOTA_SCRIPT)
+        self._health_lock = threading.Lock()
+        self._failures = 0
+        self._degraded_since: float | None = None
+        self._last_success: float | None = None
+        self._last_error = ""
+
+    def _record_success(self) -> None:
+        with self._health_lock:
+            self._degraded_since = None
+            self._last_success = time.time()
+
+    def _record_failure(self, operation: str, exc: Exception) -> None:
+        with self._health_lock:
+            self._failures += 1
+            if self._degraded_since is None:
+                self._degraded_since = time.time()
+            self._last_error = f"{operation}:{type(exc).__name__}"[:160]
+
+    def health_snapshot(self) -> dict:
+        with self._health_lock:
+            degraded_since = self._degraded_since
+            return {
+                "backend": "redis",
+                "available": degraded_since is None,
+                "degraded_since": degraded_since,
+                "degraded_seconds": (
+                    round(time.time() - degraded_since, 3)
+                    if degraded_since is not None
+                    else 0.0
+                ),
+                "failures": self._failures,
+                "last_success": self._last_success,
+                "last_error": self._last_error,
+            }
 
     def allow(self, key: str, rate: float, burst: float) -> bool:
         try:
             result = self._script(keys=[f"polygate:rl:{key}"], args=[rate, burst, time.time(), 1.0])
+            self._record_success()
             return bool(int(result))
-        except Exception:
+        except Exception as exc:
             # Redis 故障时降级放行，保证网关可用性优先
+            self._record_failure("allow", exc)
             return True
 
     def reserve_quota(
@@ -104,6 +141,7 @@ class RedisRateLimiter:
                     max(1, int(monthly_ttl)),
                 ],
             )
+            self._record_success()
             allowed, daily, monthly, reason_code = [int(value) for value in result[:4]]
             reason = ""
             if reason_code == 1:
@@ -118,7 +156,8 @@ class RedisRateLimiter:
                 "reason": reason,
                 "key": key,
             }
-        except Exception:
+        except Exception as exc:
+            self._record_failure("reserve_quota", exc)
             return {
                 "available": False,
                 "allowed": True,

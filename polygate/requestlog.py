@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS requests (
     response_json TEXT,
     error TEXT,
     upstream_model TEXT,
-    truncated INTEGER NOT NULL DEFAULT 0
+    truncated INTEGER NOT NULL DEFAULT 0,
+    delivery_state TEXT NOT NULL DEFAULT 'legacy_unknown'
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 """
@@ -171,6 +172,11 @@ class RequestLog:
                 self._conn.execute("ALTER TABLE requests ADD COLUMN logical_id TEXT NOT NULL DEFAULT ''")
             if "client" not in cols:
                 self._conn.execute("ALTER TABLE requests ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+            if "delivery_state" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE requests ADD COLUMN delivery_state TEXT NOT NULL "
+                    "DEFAULT 'legacy_unknown'"
+                )
             try:
                 # Older databases predate client/logical_id.  Create these
                 # indexes only after migrations have added their columns;
@@ -199,6 +205,7 @@ class RequestLog:
         upstream_model: str | None = None,
         client: str = "",
         logical_id: str = "",
+        delivery_state: str = "",
         ts: float | None = None,
     ) -> None:
         req_json, req_truncated = _encode_request(request)
@@ -206,13 +213,13 @@ class RequestLog:
         truncated = truncated or req_truncated
         sql = (
             "INSERT INTO requests(req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,"
-            "status_code,latency_ms,request_json,response_json,error,upstream_model,truncated) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            "status_code,latency_ms,request_json,response_json,error,upstream_model,truncated,"
+            "delivery_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         )
         params = (
             req_id, logical_id, float(ts if ts is not None else time.time()), endpoint, model, provider, key_label, client, status,
             status_code, latency_ms, req_json, resp_json, error, upstream_model,
-            int(truncated),
+            int(truncated), delivery_state or "legacy_unknown",
         )
         if self._writer is not None:
             self._writer.enqueue(sql, params)
@@ -250,7 +257,7 @@ class RequestLog:
             params.append(since)
         sql = (
             "SELECT req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,status_code,latency_ms,"
-            "upstream_model "
+            "upstream_model,delivery_state "
             "FROM requests"
         )
         if where:
@@ -276,6 +283,7 @@ class RequestLog:
                 "status_code": r[9],
                 "latency_ms": r[10],
                 "upstream_model": r[11],
+                "delivery_state": r[12],
             }
             for r in rows
         ]
@@ -283,7 +291,7 @@ class RequestLog:
     def get(self, req_id: str) -> dict | None:
         sql = (
             "SELECT req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,status_code,latency_ms,"
-            "request_json,response_json,error,upstream_model,truncated "
+            "request_json,response_json,error,upstream_model,truncated,delivery_state "
             "FROM requests WHERE req_id=?"
         )
         if self._writer is not None:
@@ -310,6 +318,7 @@ class RequestLog:
             "error": row[13],
             "upstream_model": row[14],
             "truncated": bool(row[15]),
+            "delivery_state": row[16],
         }
 
     @staticmethod
@@ -332,6 +341,7 @@ class RequestLog:
             "latency_ms": row[10],
             "upstream_model": row[11],
             "error": row[12],
+            "delivery_state": row[13],
         }
 
     @staticmethod
@@ -398,7 +408,7 @@ class RequestLog:
         placeholders = ",".join("?" for _ in group_ids)
         details_sql = (
             "SELECT req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,status_code,"
-            "latency_ms,upstream_model,error FROM requests "
+            "latency_ms,upstream_model,error,delivery_state FROM requests "
             f"WHERE {group_expr} IN ({placeholders}) ORDER BY id ASC"
         )
         if self._writer is not None:
@@ -422,7 +432,7 @@ class RequestLog:
         group_expr = self._group_id_expr()
         sql = (
             "SELECT req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,status_code,"
-            "latency_ms,upstream_model,error,request_json,response_json,truncated FROM requests "
+            "latency_ms,upstream_model,error,delivery_state,request_json,response_json,truncated FROM requests "
             f"WHERE {group_expr}=? ORDER BY id ASC"
         )
         if self._writer is not None:
@@ -434,10 +444,10 @@ class RequestLog:
             return None
         attempts: list[dict] = []
         for row in rows:
-            attempt = self._attempt_row(row[:13])
-            attempt["request"] = json.loads(row[13]) if row[13] else None
-            attempt["response"] = json.loads(row[14]) if row[14] else None
-            attempt["truncated"] = bool(row[15])
+            attempt = self._attempt_row(row[:14])
+            attempt["request"] = json.loads(row[14]) if row[14] else None
+            attempt["response"] = json.loads(row[15]) if row[15] else None
+            attempt["truncated"] = bool(row[16])
             attempts.append(attempt)
         result = self._group_summary(attempts)
         result["request"] = attempts[0].get("request")

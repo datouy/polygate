@@ -62,11 +62,13 @@ class UpstreamError(Exception):
         message: str,
         body: bytes | None = None,
         headers: dict | None = None,
+        delivery_state: str = "",
     ):
         self.status = status
         self.message = message
         self.body = body
         self.headers: dict = dict(headers or {})
+        self.delivery_state = delivery_state or "not_sent"
         super().__init__(message)
 
 

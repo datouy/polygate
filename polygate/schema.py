@@ -14,9 +14,9 @@ from typing import Any
 
 SCHEMA_VERSIONS: dict[str, int] = {
     "usage": 1,
-    "request_log": 1,
-    "cost": 1,
-    "budget": 1,
+    "request_log": 2,
+    "cost": 2,
+    "budget": 2,
     "compatibility": 1,
     "config": 1,
     "virtual_keys": 1,
@@ -92,8 +92,8 @@ def schema_versions(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
 
 def schema_versions_for_path(db_path: str | Path) -> dict[str, dict[str, Any]]:
     """Read schema versions without creating or modifying the database."""
-    path = Path(db_path)
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    path = Path(db_path).expanduser().resolve()
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
     try:
         return schema_versions(conn)
     finally:

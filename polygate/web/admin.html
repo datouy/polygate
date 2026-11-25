@@ -306,6 +306,13 @@
         </section>
 
         <section class="view" data-view="diagnostics" aria-labelledby="page-title" hidden>
+          <section class="panel" aria-labelledby="runtime-health-title">
+            <div class="section-heading"><h2 id="runtime-health-title">运行与恢复状态</h2><span>实时</span></div>
+            <div class="detail-grid" id="runtime-health">
+              <div class="detail-item"><span>状态</span><strong>载入中</strong></div>
+            </div>
+          </section>
+
           <section class="panel" aria-labelledby="compat-title">
             <div class="section-heading"><h2 id="compat-title">Provider 兼容性</h2><span id="compat-time"></span></div>
             <form class="inline-form" id="compat-form">
@@ -400,6 +407,7 @@
           <section class="panel" aria-labelledby="budget-title">
             <div class="section-heading"><h2 id="budget-title">预算</h2></div>
             <form class="budget-form" id="budget-form">
+              <label class="field"><span>未定价模型策略</span><select id="budget-mode" required><option value="strict">strict · 拒绝调用</option><option value="advisory">advisory · 记录并放行</option></select></label>
               <label class="field"><span>默认输出上限</span><input id="budget-max-output" type="number" min="1" required></label>
               <label class="field"><span>每 token 字节</span><input id="budget-bytes-token" type="number" min="0.25" step="0.25" required></label>
               <label class="field"><span>预占 TTL</span><input id="budget-ttl" type="number" min="1" required></label>

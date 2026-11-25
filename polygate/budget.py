@@ -1,8 +1,9 @@
-"""跨进程硬预算账本。
+"""跨进程预算预占账本。
 
 预算请求在调用上游前以保守成本上限预占额度，调用结束后按实际 usage 结算。
 SQLite 的 ``BEGIN IMMEDIATE`` 保证同一数据库上的检查与插入具备原子性；
 多进程共享数据库时不会因为“先查后写”同时穿过预算。
+估算不是绝对费用上限：实际 usage、非 token 计价或定价误差仍可产生超额。
 """
 
 from __future__ import annotations
@@ -33,10 +34,36 @@ CREATE TABLE IF NOT EXISTS budget_leases (
     expires_at REAL NOT NULL,
     reserved_cost REAL NOT NULL DEFAULT 0,
     actual_cost REAL,
-    state TEXT NOT NULL
+    state TEXT NOT NULL,
+    logical_id TEXT NOT NULL DEFAULT '',
+    settled_at REAL,
+    settlement_source TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_budget_lease_client_period
     ON budget_leases(client, period_start, state, expires_at);
+CREATE TABLE IF NOT EXISTS budget_lease_attempts (
+    lease_id TEXT NOT NULL,
+    req_id TEXT NOT NULL,
+    logical_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    PRIMARY KEY(lease_id, req_id)
+);
+CREATE INDEX IF NOT EXISTS idx_budget_attempt_req ON budget_lease_attempts(req_id);
+CREATE TABLE IF NOT EXISTS budget_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    ts REAL NOT NULL,
+    lease_id TEXT NOT NULL,
+    logical_id TEXT NOT NULL DEFAULT '',
+    req_id TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    amount REAL NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_budget_events_lease ON budget_events(lease_id, id);
 """
 
 
@@ -47,6 +74,7 @@ class BudgetLease:
     period_start: float
     reserved_cost: float
     expires_at: float
+    logical_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -56,6 +84,21 @@ class BudgetReservation:
     used: float
     limit: float
     reserved: float
+
+
+def pricing_for_model(pricing: dict, model: str) -> dict:
+    value = pricing.get(model) or pricing.get("*") or {}
+    return value if isinstance(value, dict) else {}
+
+
+def has_positive_pricing(pricing: dict, model: str) -> bool:
+    price = pricing_for_model(pricing, model)
+    try:
+        return float(price.get("input", 0) or 0) > 0 or float(
+            price.get("output", 0) or 0
+        ) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def estimate_cost_upper_bound(
@@ -68,7 +111,7 @@ def estimate_cost_upper_bound(
     completion_is_relevant: bool = True,
 ) -> float:
     """按请求 JSON 体积与输出上限估算成本，用于预算预占。"""
-    price = pricing.get(model) or pricing.get("*") or {}
+    price = pricing_for_model(pricing, model)
     input_price = float(price.get("input", 0) or 0) / 1_000_000
     output_price = float(price.get("output", 0) or 0) / 1_000_000
     if input_price <= 0 and output_price <= 0:
@@ -101,16 +144,68 @@ class BudgetLedger:
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         ensure_schema_version(
             self._conn,
             "budget",
             SCHEMA_VERSIONS["budget"],
-            "cross-process budget reservations and leases",
+            "budget leases linked to logical requests, attempts and posting events",
         )
+
+    def _migrate(self) -> None:
+        """Add accounting links to databases created by previous releases."""
+        with self._lock:
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(budget_leases)")}
+            if "logical_id" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE budget_leases ADD COLUMN logical_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "settled_at" not in columns:
+                self._conn.execute("ALTER TABLE budget_leases ADD COLUMN settled_at REAL")
+            if "settlement_source" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE budget_leases ADD COLUMN settlement_source TEXT NOT NULL DEFAULT ''"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_budget_lease_logical "
+                "ON budget_leases(logical_id)"
+            )
+            self._conn.commit()
 
     def _flush_pending(self) -> None:
         if self._writer is not None:
             self._writer.flush(timeout=5.0)
+
+    def _post_event(
+        self,
+        *,
+        lease_id: str,
+        logical_id: str,
+        req_id: str,
+        client: str,
+        event_type: str,
+        amount: float,
+        source: str,
+        metadata: dict | None = None,
+        ts: float | None = None,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO budget_events("
+            "event_id,ts,lease_id,logical_id,req_id,client,event_type,amount,source,metadata_json"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                uuid.uuid4().hex,
+                float(ts if ts is not None else time.time()),
+                lease_id,
+                logical_id or "",
+                req_id or "",
+                client,
+                event_type,
+                max(0.0, float(amount)),
+                source or "",
+                json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
 
     def reserve(
         self,
@@ -121,6 +216,7 @@ class BudgetLedger:
         reserved_cost: float,
         baseline_cost: float,
         ttl_seconds: float,
+        logical_id: str = "",
     ) -> BudgetReservation:
         now = time.time()
         expires_at = now + max(1.0, float(ttl_seconds))
@@ -166,13 +262,39 @@ class BudgetLedger:
                     )
                 self._conn.execute(
                     "INSERT INTO budget_leases"
-                    "(id,client,period_start,created_at,expires_at,reserved_cost,actual_cost,state) "
-                    "VALUES(?,?,?,?,?,?,NULL,'reserved')",
-                    (lease_id, client, float(period_start), now, expires_at, float(reserved_cost)),
+                    "(id,client,period_start,created_at,expires_at,reserved_cost,actual_cost,state,logical_id) "
+                    "VALUES(?,?,?,?,?,?,NULL,'reserved',?)",
+                    (
+                        lease_id,
+                        client,
+                        float(period_start),
+                        now,
+                        expires_at,
+                        float(reserved_cost),
+                        logical_id or "",
+                    ),
+                )
+                self._post_event(
+                    lease_id=lease_id,
+                    logical_id=logical_id,
+                    req_id="",
+                    client=client,
+                    event_type="reserved",
+                    amount=float(reserved_cost),
+                    source="estimate",
+                    metadata={"limit": float(limit), "baseline": float(baseline)},
+                    ts=now,
                 )
                 self._conn.execute("COMMIT")
                 return BudgetReservation(
-                    lease=BudgetLease(lease_id, client, float(period_start), float(reserved_cost), expires_at),
+                    lease=BudgetLease(
+                        lease_id,
+                        client,
+                        float(period_start),
+                        float(reserved_cost),
+                        expires_at,
+                        logical_id or "",
+                    ),
                     reason=None,
                     used=used,
                     limit=float(limit),
@@ -185,18 +307,106 @@ class BudgetLedger:
                     pass
                 raise
 
-    def settle(self, lease_id: str, actual_cost: float, *, released: bool = False) -> None:
-        state = "released" if released and actual_cost <= 0 else "settled"
-        sql = (
-            "UPDATE budget_leases SET state=?, actual_cost=?, reserved_cost=0 "
-            "WHERE id=? AND state='reserved'"
-        )
-        params = (state, max(0.0, float(actual_cost)), lease_id)
-        if self._writer is not None:
-            if self._writer.enqueue(sql, params):
-                return
+    def bind_attempt(
+        self,
+        lease_id: str,
+        *,
+        logical_id: str,
+        req_id: str,
+        provider: str,
+    ) -> None:
+        """Link one upstream attempt to its logical request and budget lease."""
+        if not lease_id or not req_id:
+            return
+        self._flush_pending()
         with self._lock:
-            self._conn.execute(sql, params)
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT client,logical_id,state FROM budget_leases WHERE id=?",
+                    (lease_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("ROLLBACK")
+                    return
+                client, current_logical, state = str(row[0]), str(row[1] or ""), str(row[2])
+                if not current_logical and logical_id:
+                    self._conn.execute(
+                        "UPDATE budget_leases SET logical_id=? WHERE id=?",
+                        (logical_id, lease_id),
+                    )
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO budget_lease_attempts"
+                    "(lease_id,req_id,logical_id,provider,ts) VALUES(?,?,?,?,?)",
+                    (lease_id, req_id, logical_id or "", provider or "", time.time()),
+                )
+                if cursor.rowcount:
+                    self._post_event(
+                        lease_id=lease_id,
+                        logical_id=logical_id,
+                        req_id=req_id,
+                        client=client,
+                        event_type="attempt",
+                        amount=0.0,
+                        source=state,
+                        metadata={"provider": provider or ""},
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def settle(
+        self,
+        lease_id: str,
+        actual_cost: float,
+        *,
+        released: bool = False,
+        source: str = "actual",
+        req_id: str = "",
+    ) -> None:
+        """Settle once and append a posting event in the same transaction."""
+        amount = max(0.0, float(actual_cost))
+        state = "released" if released and amount <= 0 else "settled"
+        self._flush_pending()
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT client,logical_id,state FROM budget_leases WHERE id=?",
+                    (lease_id,),
+                ).fetchone()
+                if row is None or not str(row[2]) == "reserved":
+                    self._conn.execute("COMMIT")
+                    return
+                client, logical_id = str(row[0]), str(row[1] or "")
+                now = time.time()
+                self._conn.execute(
+                    "UPDATE budget_leases SET state=?,actual_cost=?,reserved_cost=0,"
+                    "settled_at=?,settlement_source=? WHERE id=? AND state='reserved'",
+                    (state, amount, now, source or "", lease_id),
+                )
+                self._post_event(
+                    lease_id=lease_id,
+                    logical_id=logical_id,
+                    req_id=req_id,
+                    client=client,
+                    event_type=state,
+                    amount=amount,
+                    source=source or state,
+                    metadata={"released": bool(released)},
+                    ts=now,
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     def usage(self, client: str, period_start: float, baseline_cost: float = 0.0) -> dict:
         now = time.time()

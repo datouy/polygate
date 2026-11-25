@@ -10,13 +10,49 @@ from __future__ import annotations
 
 import logging
 import queue
+import shutil
 import sqlite3
 import threading
 from collections.abc import Iterable
+from pathlib import Path
 
 _SENTINEL = object()
 _MAX_QUEUE = 100_000  # 写入队列上限：超过后丢弃写入，避免磁盘异常时内存无界增长
 _LOG = logging.getLogger(__name__)
+
+
+def sqlite_storage_snapshot(db_path: str) -> dict:
+    """Return cheap filesystem and SQLite sidecar gauges for operations."""
+    path = Path(db_path).expanduser().resolve()
+
+    def size_of(candidate: Path) -> int:
+        try:
+            return int(candidate.stat().st_size)
+        except OSError:
+            return 0
+
+    database_bytes = size_of(path)
+    wal_bytes = size_of(Path(f"{path}-wal"))
+    shm_bytes = size_of(Path(f"{path}-shm"))
+    try:
+        usage = shutil.disk_usage(path.parent)
+        disk_total = int(usage.total)
+        disk_free = int(usage.free)
+        disk_used_ratio = round((usage.total - usage.free) / usage.total, 6) if usage.total else 0.0
+    except OSError:
+        disk_total = 0
+        disk_free = 0
+        disk_used_ratio = 0.0
+    return {
+        "database_bytes": database_bytes,
+        "wal_bytes": wal_bytes,
+        "shm_bytes": shm_bytes,
+        "sidecar_bytes": wal_bytes + shm_bytes,
+        "wal_to_database_ratio": round(wal_bytes / database_bytes, 6) if database_bytes else 0.0,
+        "disk_total_bytes": disk_total,
+        "disk_free_bytes": disk_free,
+        "disk_used_ratio": disk_used_ratio,
+    }
 
 
 class BatchWriter:
