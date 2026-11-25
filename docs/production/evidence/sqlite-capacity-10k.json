@@ -1,0 +1,105 @@
+{
+  "format": "polygate-sqlite-capacity-drill-v1",
+  "run_at": "2026-11-25T03:50:07Z",
+  "polygate_version": "0.1.0",
+  "provider_calls": 0,
+  "latency_source": "synthetic_rows_not_service_load",
+  "rows_requested": 10000,
+  "eventual_writes_expected": 20000,
+  "eventual_writes_accounted": 20000,
+  "enqueue_seconds": 0.081797,
+  "write_seconds": 0.263005,
+  "requested_enqueue_rate": 122253.872,
+  "stored_rows_per_second": 38022.105,
+  "eventual_flush_ok": true,
+  "writer": {
+    "queued": 0,
+    "written": 20000,
+    "dropped": 0,
+    "failed": 0,
+    "flush_timeouts": 0,
+    "last_error": ""
+  },
+  "storage_during_writes": {
+    "database_bytes": 7610368,
+    "wal_bytes": 7980472,
+    "shm_bytes": 32768,
+    "sidecar_bytes": 8013240,
+    "wal_to_database_ratio": 1.048632,
+    "disk_total_bytes": 409006469120,
+    "disk_free_bytes": 238523310080,
+    "disk_used_ratio": 0.416823
+  },
+  "stored_rows": {
+    "requests": 10000,
+    "costs": 10000
+  },
+  "source_integrity": "ok",
+  "synthetic_latency_ms": {
+    "p50": 259.0,
+    "p95": 475.0,
+    "p99": 494.0
+  },
+  "backup_seconds": 0.103122,
+  "backup_database_bytes": 7610368,
+  "backup_sha256": "799ab6505656dbbaecc081ae1f96b68d9962062f8d686eaf9adbde1ff8287cd0",
+  "backup_schema_versions": {
+    "cost": {
+      "version": 2,
+      "applied_at": 1795578607.0564115,
+      "description": "cost records linked to request attempts and budget leases"
+    },
+    "request_log": {
+      "version": 2,
+      "applied_at": 1795578607.0559785,
+      "description": "request log, attempt groups and replay bodies"
+    }
+  },
+  "restore_seconds": 0.174899,
+  "restore_integrity": "ok",
+  "restore_schema_versions": {
+    "cost": {
+      "version": 2,
+      "applied_at": 1795578607.0564115,
+      "description": "cost records linked to request attempts and budget leases"
+    },
+    "request_log": {
+      "version": 2,
+      "applied_at": 1795578607.0559785,
+      "description": "request log, attempt groups and replay bodies"
+    }
+  },
+  "restored_rows": {
+    "requests": 10000,
+    "costs": 10000
+  },
+  "reconciliation": {
+    "ok": true,
+    "cost_total": 3.6,
+    "linked_cost_total": 0.0,
+    "settled_lease_total": 0.0,
+    "unexplained_delta": 0.0,
+    "missing_request_rows": 0,
+    "successful_requests_without_cost": 0,
+    "settled_leases_without_cost": 0,
+    "duplicate_settlements": 0,
+    "by_source": [
+      {
+        "source": "actual",
+        "rows": 10000,
+        "cost": 3.6
+      }
+    ]
+  },
+  "gate": {
+    "passed": true,
+    "criteria": [
+      "flush completed",
+      "written+failed+dropped equals two writes per request",
+      "no dropped writes, failed writes or flush timeouts",
+      "request and cost row counts equal the input",
+      "backup and restore integrity_check both return ok",
+      "billing reconciliation reports ok"
+    ]
+  }
+}

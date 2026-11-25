@@ -2,7 +2,7 @@
 
 国产大模型统一 API 网关。对外提供一个 OpenAI 兼容端点，统一处理多 Provider 路由、故障切换、限流、配额、成本和管理面板。
 
-[快速开始](#快速开始--quick-start) · [管理面板](#管理面板--admin-panel) · [API](#api) · [运维](docs/OPERATIONS.md) · [变更记录](CHANGELOG.md)
+[快速开始](#快速开始--quick-start) · [管理面板](#管理面板--admin-panel) · [API](#api) · [运维](docs/OPERATIONS.md) · [生产门禁](docs/production/README.md) · [变更记录](CHANGELOG.md)
 
 ---
 
@@ -19,6 +19,7 @@
 | 配额预占 · Quota reservation | 日/月调用配额用进程内计数预约，请求热路径不重复扫库；成本预算另由 SQLite 租约账本控制 |
 | 请求体大小限制 · Body limits | 普通请求 10MB / 音频 25MB，Content-Length 与 chunked/multipart 读取路径都拦截 |
 | 流式透传 · Streaming | SSE 原样转发，自动注入 `stream_options.include_usage`（可用 `stream_include_usage` 开关） |
+| 流式终态 · Stream terminal state | 正常完成、总超时、客户端断连、上游截断和协议错误分别记录 `terminal_state`，并导出 Prometheus 计数 |
 | Embeddings 转发 · Embeddings | `/v1/embeddings` 统一转发 |
 | 语音转写转发 · Transcription | `/v1/audio/transcriptions` 统一转发（multipart） |
 | 扩展协议 · Extended protocols | `/v1/responses`（含 SSE）、图像生成、TTS、语音翻译与 Rerank；音频二进制响应与 multipart 上传按原协议处理 |
@@ -33,7 +34,7 @@
 | Provider 兼容性矩阵 · Compatibility matrix | 主动探测对话、流式 usage、工具调用、JSON Mode 与 `/models` 端点，结果持久化 |
 | Provider 保存前测试 · Pre-save test | 使用新地址与 Key 探测 `/models`，返回延迟、状态码和发现的模型，不写配置 |
 | 能力约束式路由 · Capability routing | 控制器会从 tools、JSON Mode、图片输入和 stream 自动推导能力要求，只在兼容候选间切换 |
-| 硬预算账本 · Budget ledger | 月预算在调用前按成本上限原子预占，调用后按 usage 结算；SQLite 多进程共享时仍保持原子检查 |
+| 预算预占账本 · Budget ledger | 月预算在调用前按成本上限原子预占，调用后按 usage 结算；未定价模型可 fail-closed，账本支持逐笔对账 |
 | 按 Key 成本记账 · Cost accounting | 结合各家 token 单价，按 Key/模型汇总成本 |
 | Prometheus 指标 · Metrics | `/metrics` 导出调用、错误、token、延迟、熔断状态 |
 | 排障透传 · Observability | 透传上游 `ratelimit-*` / `retry-after`，响应头带 `X-Request-ID` 可对齐请求日志 |
@@ -45,6 +46,7 @@
 | 管理员治理 · Administration | SQLite 管理员、scrypt 密码、12 小时会话、viewer/operator/owner 权限、CSRF 与不可篡改审计日志 |
 | Schema 与恢复 · Schema & recovery | 组件 schema 版本登记、旧库升级、新库拒绝旧程序启动；SQLite Online Backup、完整性校验与回滚快照 |
 | 结构化可观测 · Structured observability | 默认 JSON 访问日志、请求 ID、Prometheus；可选 OpenTelemetry，缺少依赖时明确告警 |
+| SDK 合同测试 · SDK contract | 使用 OpenAI Python SDK 2.x 对 Chat、流式 Chat、Responses、Embeddings 与错误映射做端到端合同验证 |
 | 安全容器基线 · Container baseline | 非 root、只读根文件系统、丢弃 Linux capabilities、健康检查、资源与日志轮转限制 |
 
 ---
@@ -114,15 +116,18 @@ docker compose --profile redis up -d --build
 ```yaml
 db_path: polygate.db             # SQLite：用量持久化 + 配置覆盖（留空则禁用）· persistence & config overrides
 stream_include_usage: true       # 流式自动注入 include_usage 统计 token（部分厂商不兼容可关）· stream usage injection
-log_retention_days: 0            # 日志保留天数（0=永久）；>0 定期清理过旧记录，防止 SQLite 无限增长 · log retention
+log_retention_days: 0            # 0=永久；>0 清空旧正文并删除旧 calls，保留成本/预算/请求元数据 · content retention
 limits:                          # 单次逻辑请求的容错预算 · per-request fault-tolerance budget
   total_timeout: 180             # 整个请求（含故障切换重试）的总超时（秒）· total timeout (s)
   max_attempts: 8                # 最多尝试的 Provider × Key 候选数 · max upstream attempts
   retry_backoff: 0.15            # 重试基础退避（秒），带随机抖动，指数封顶 · retry backoff base (s)
-budget:                          # 客户月预算硬预占 · hard monthly budget reservations
+budget:                          # 月预算保守预占（不是绝对费用上限）· conservative reservations
+  mode: strict                   # strict 对未定价模型 fail-closed；advisory 仅记录
   default_max_output_tokens: 4096
   bytes_per_token: 2.0           # 估算宽度，越小越保守 · smaller values reserve more
   reservation_ttl: 900           # 异常中断预占失效时间（秒）· stale reservation TTL
+billing:
+  timezone: Asia/Shanghai         # IANA 时区；日/月配额周期边界 · billing boundaries
 auth:
   api_key: "change-me"           # 网关入口密钥 · gateway key
   admin_key: ""                  # 管理端口密钥（留空复用 api_key）· admin key
@@ -196,7 +201,7 @@ models:
 | 路由 | Provider 状态、密钥数量、连续失败、限流；新建或编辑模型、多上游权重与能力 |
 | 用量与成本 | 模型用量、延迟、每日历史、按 Key / 客户端成本、客户端配额 |
 | 请求 | 按逻辑请求聚合、过滤、分页、完整 attempt 链、请求和响应详情 |
-| 诊断 | Provider 兼容性探针，确认后写入路由能力；多模型请求对比 |
+| 诊断 | 运行/恢复状态、SQLite/WAL/磁盘水位、Redis 降级、日志保留、升级备份、Provider 兼容性探针与多模型对比 |
 | 设置 | Provider 测试与修改、新增 Provider、虚拟 Key 生命周期、预算参数 |
 | 治理 | 管理员与角色、配置版本、回滚、审计事件；viewer 只读，operator 可诊断/重放，owner 可发布配置和管理用户 |
 
@@ -206,7 +211,7 @@ models:
 
 ## API
 
-支持 OpenAI 风格的对话、Responses、图像、语音和 Embedding 协议；不同上游实现细节仍以对应 Provider 为准。把 OpenAI SDK 的 `base_url` 指向网关即可。
+支持 OpenAI 风格的对话、Responses、图像、语音和 Embedding 协议；不同上游实现细节仍以对应 Provider 为准。把 OpenAI SDK 的 `base_url` 指向网关即可。仓库中的 `tests/test_openai_sdk_contract.py` 使用官方 OpenAI Python SDK 验证本地 Demo 的 Chat、流式 Chat、Responses、Embeddings 与错误响应；这证明网关合同，不替代真实 Provider 验收。
 
 | 方法 Method | 路径 Path | 说明 Description |
 |---|---|---|
@@ -246,6 +251,7 @@ models:
 | GET | `/v1/usage` | 实时用量 · live usage（admin） |
 | GET | `/v1/usage/history?days=7` | 每日用量历史 · daily history（admin） |
 | GET | `/v1/costs` | 近 30 天按 Key / 模型 / 客户端成本 · rolling 30-day cost summary（admin） |
+| GET | `/v1/billing/reconcile?days=30` | 请求、attempt、成本、预算租约逐笔对账 · per-request reconciliation（admin） |
 | GET | `/v1/requests?limit=50` | 请求日志列表 · request log（admin） |
 | GET | `/v1/requests/{req_id}` | 请求详情 · request detail（admin） |
 | GET | `/v1/requests/groups?limit=50` | 按逻辑请求聚合的列表 · logical request groups（admin） |
@@ -362,9 +368,27 @@ curl -X POST http://127.0.0.1:8000/v1/compatibility/run \
 
 ### 预算账本 · Budget ledger
 
-`auth.client_keys[].monthly_budget` 仍是每个业务方的预算上限。配置 `db_path` 后，预算会走 SQLite 租约账本：请求前按序列化请求体积、`bytes_per_token` 和最大输出 token 估算成本上限，使用 `BEGIN IMMEDIATE` 原子检查并预占；请求结束后按上游 usage 结算。上游未返回 usage 时，按预占上限保守结算。
+`auth.client_keys[].monthly_budget` 仍是每个业务方的预算策略。配置 `db_path` 后，预算会走 SQLite 租约账本：请求前按序列化请求体积、`bytes_per_token` 和最大输出 token 估算成本上限，使用 `BEGIN IMMEDIATE` 原子检查并预占；请求结束后按上游 usage 结算。上游未返回 usage 时，按预占上限保守结算。
+
+`budget.mode: strict` 会在创建预算 Key 的请求使用未定价模型时拒绝调用；`advisory` 只记录并允许调用。两者都不会改变既有 OpenAI 响应结构。由上游实际 usage 超过估算造成的超额会保留在 `actual`、`overage` 和成本明细中，下一次请求再按已结算用量拦截。
 
 该预占是**基于 pricing 的保守估算**，不是精确 tokenizer 上界，也不覆盖按分钟、图片、音频时长等非 token 计价。实际 usage 高于估算时仍可能超过预算，超出部分会计入已用成本。`reservation_ttl` 应大于单次请求的 `limits.total_timeout`，异常中断的租约到期后自动失效。若需要按 token 精确控制，请同时让上游返回 usage（流式建议保留 `stream_include_usage: true`）。
+
+请求日志、成本和预算租约使用共同的 `logical_id`、`req_id` 与 `lease_id` 关联。新成本行记录 `actual`、`estimated` 或 `unreported_usage` 来源及 `pricing_revision`；旧行明确标记 `legacy_unlinked`。对账接口应返回 `unexplained_delta: 0`，发现非零时先停止扩大预算流量：
+
+```bash
+curl -H "Authorization: Bearer <admin-key>" \
+  "http://127.0.0.1:8000/v1/billing/reconcile?days=30"
+```
+
+### 重试、流式终态与计费来源 · Retry and terminal semantics
+
+- 请求校验失败返回 OpenAI 兼容的 422；未知模型返回 404，已配置但没有健康路由的模型返回带 `Retry-After` 的 503。
+- 每个尝试记录 `delivery_state`：`not_sent`、`response_started`、`outcome_unknown` 或 `legacy_unknown`。已发送但结果未知的 POST 不会自动跨 Provider 重放，而是返回 `upstream_outcome_unknown`，避免重复执行和重复计费。
+- 5xx 会跳过同一 Provider 的剩余 Key；429 会先尝试其他候选，不因单个 `Retry-After` 阻塞可用备份。全部候选 429 时透传最大的合理 `Retry-After`。
+- `limits.total_timeout` 覆盖 SSE/二进制流的完整生成过程。超时只发送一个 `service_unavailable/request_timeout` 终态事件，并按无 usage 策略保守记账。
+- `billing.timezone` 使用 IANA 时区计算日/月边界，默认 `Asia/Shanghai`，不依赖 Linux 容器本地时区。
+- Redis 降级保持可用性优先，但 `/v1/status`、管理台诊断页与 Prometheus 会显示 `available=false`、降级时长、失败次数和最后错误类型；跨进程配额此时存在需要补偿的漂移。
 
 ---
 
@@ -395,9 +419,13 @@ python -m polygate.backup restore \
 
 恢复前会自动生成 `*.pre-restore-*` 安全快照，并清理目标库的旧 `-wal/-shm`，再原子替换。主密钥默认不打包；如使用本地主密钥并希望灾备恢复，可显式添加 `--include-master-key` 与 `--restore-master-key`。使用 `POLYGATE_MASTER_KEY` 时，生产环境应在独立密钥管理系统中保存原值。
 
+检测到旧 schema 时，应用会在任何持久化 store 执行迁移前创建并复查在线快照，默认位于 `<db 目录>/backups/schema-upgrades/`；也可用 `POLYGATE_MIGRATION_BACKUP_DIR` 指向独立运维目录。备份或完整性校验失败会拒绝启动。该快照是升级回滚点，不替代异地灾备或主密钥托管。
+
 ### Schema、日志与追踪 · Schema, logs and traces
 
-所有持久化组件在 `schema_migrations` 登记版本。旧库自动补齐当前版本；如果数据库版本高于程序支持范围，服务拒绝启动，避免旧程序写入新结构。
+所有持久化组件在 `schema_migrations` 登记版本。旧库会先做迁移前快照，再以只增列/只增表方式升级；如果数据库版本高于程序支持范围、快照失败或完整性校验失败，服务拒绝启动。回退到旧程序前必须恢复对应的迁移前快照，不能假设旧程序能读取已升级的结构。
+
+`log_retention_days > 0` 的维护任务分批清空过期请求/响应正文并删除旧 `calls` 聚合；请求元数据、成本、预算租约和账本事件保留。成功/失败次数、实际清理行数和最后错误可在 `/v1/status`、管理台诊断页和 `polygate_retention_*` 指标中看到。默认值仍为 0，避免擅自删除已有正文；生产环境需要按数据分级确定保留期。
 
 访问日志默认是单行 JSON，`POLYGATE_LOG_FORMAT=text` 可切换文本格式。日志不会记录请求体、Authorization、Cookie 或 API Key。显式设置 `POLYGATE_OTEL_ENABLED=1` 并安装 OpenTelemetry FastAPI instrumentation 后启用 tracing；缺少依赖时只告警，业务继续运行。
 
@@ -437,6 +465,8 @@ polygate/
 │   ├── config.py          # 配置加载 + 环境变量展开 · config loader
 │   ├── db.py              # 单连接 + 后台批量写 · shared SQLite & batch writer
 │   ├── schema.py          # schema 版本登记与兼容性检查 · schema registry
+│   ├── migrations.py      # 迁移前在线快照与启动门禁 · pre-migration backup guard
+│   ├── retention.py       # 有界正文过期与会计保留 · bounded retention
 │   ├── backup.py          # 在线备份 / 校验 / 恢复 CLI · backup & restore CLI
 │   ├── governance.py      # 管理员、会话与审计 · admin governance
 │   ├── demo.py            # 本地零 Key 演示环境 · isolated demo
@@ -463,6 +493,9 @@ polygate/
 │   ├── schemas.py         # 请求模型 · request schemas
 │   └── errors.py          # 异常与重试策略 · errors & retry policy
 ├── docs/OPERATIONS.md     # 生产部署与恢复手册 · operations guide
+├── docs/production/       # SLO、对账不变量、故障矩阵、FMEA 与发布门禁 · production gates
+├── scripts/
+│   └── sqlite_capacity_drill.py # 临时库容量、备份与恢复演练 · SQLite capacity drill
 ├── examples/
 │   ├── client.py          # Python 客户端示例 · client example
 │   └── curl.sh            # curl 示例 · curl example
@@ -483,6 +516,12 @@ polygate/
     ├── test_admin_governance.py # 账号 / RBAC / CSRF / 审计 / 回滚
     ├── test_backup.py           # 在线备份、校验与恢复
     ├── test_schema.py           # schema 版本兼容性
+    ├── test_migrations.py       # 旧库升级、迁移前备份与恢复回滚
+    ├── test_billing_reliability.py # 预算、成本与租约逐笔对账
+    ├── test_failure_semantics.py   # 429/401、断连与流总截止
+    ├── test_protocol_errors.py     # OpenAI 兼容 404/422/503 错误面
+    ├── test_openai_sdk_contract.py # 官方 OpenAI SDK 协议合同
+    ├── test_retention.py           # 正文过期不删除会计账本
     ├── test_protocols.py        # Responses / 图像 / TTS / 翻译 / Rerank
     ├── test_failover.py     # 多 Key 401 轮询 / 别名重放
     └── test_e2e.py          # 端到端（Mock 上游）
@@ -499,9 +538,21 @@ python -m pip install -r requirements-dev.lock.txt
 python -m pytest -q
 ```
 
-覆盖：配置展开、路由/故障切换、多 Key 401 轮询、限流（内存/Redis）、熔断三态与健康探测语义、SQLite 持久化与 schema 兼容、备份恢复、Prometheus、结构化日志脱敏、成本记账、请求日志与 attempt 聚合、Provider 密钥加密/迁移、虚拟 Key、账号 RBAC/CSRF/审计/配置回滚，以及 Mock 上游下的对话、Responses SSE、Embeddings、图像、语音转写/翻译/TTS、Rerank 与重放。
+覆盖：配置展开、路由/故障切换、多 Key 401/429 语义、已发送但结果未知时禁止重复执行、流总截止与 `done/timeout/client_disconnected/upstream_error/protocol_error` 终态、限流（内存/Redis）、熔断三态、SQLite 持久化与 schema v1→v2 升级回滚、在线写入期间备份与活跃写连接恢复拒绝、Prometheus、结构化日志脱敏、预算/成本/租约逐笔对账、正文保留、请求日志与 attempt 聚合、Provider 密钥加密/迁移、虚拟 Key、账号 RBAC/CSRF/审计/配置回滚，以及 Mock 上游下的对话、Responses SSE、Embeddings、图像、语音转写/翻译/TTS、Rerank 与重放。OpenAI Python SDK 2.41.1 合同测试单独覆盖 Chat、流式 Chat、Responses、Embeddings、404 与 422 错误映射。
 
 测试结果由 CI 动态生成（见上方徽章）；Redis 相关用例在本机未装/未启动 Redis 时自动跳过。
+
+### 单节点容量与发布门禁 · Capacity and release gate
+
+SQLite 容量演练只使用临时目录和合成请求行，不访问 Provider，也不读取生产数据库：
+
+```powershell
+python scripts\sqlite_capacity_drill.py --rows 50000 --strict
+```
+
+当前证据见 [生产门禁与原始结果](docs/production/README.md)：10,000 与 50,000 条合成请求均完成写入、备份、恢复、完整性和对账，严格门禁通过；100,000 条同步突发两次都失败，各自 200,000 个预期写入中实际完成 102,136 与 104,985，drop 随调度变化。100k 结果表明请求面可能继续返回成功，而请求日志/成本写入已被背压丢弃；第二次复跑还出现 1 条成功请求缺少成本，对账失败。因此发布时必须同时检查 `polygate_sqlite_dropped_writes_total`、`polygate_sqlite_failed_writes_total` 与 `/v1/status.storage_health.writer`，不能只依赖 SQL 对账。
+
+当前门禁结论：本地 Demo/Mock 为 Go；受控单节点试点为 Conditional Go；真实 Provider/真实账单外部生产、Docker/Linux 目标环境与多节点 HA 仍为 No-Go 或未认证。详见 [Go/No-Go 检查单](docs/production/go-no-go-checklist.md)。
 
 *Covers: config expansion, routing/failover, multi-key 401 rotation, rate limiting (memory/Redis), circuit-breaker states & probe semantics, SQLite persistence, Prometheus metrics, cost accounting, request logging & oversized-response truncation, live config editing with hot reload (SQLite overrides, yaml untouched), end-to-end chat (streaming & non-streaming), embeddings, transcription and model-alias replay against a mock upstream.*
 

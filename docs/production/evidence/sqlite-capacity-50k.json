@@ -1,0 +1,105 @@
+{
+  "format": "polygate-sqlite-capacity-drill-v1",
+  "run_at": "2026-11-25T03:50:11Z",
+  "polygate_version": "0.1.0",
+  "provider_calls": 0,
+  "latency_source": "synthetic_rows_not_service_load",
+  "rows_requested": 50000,
+  "eventual_writes_expected": 100000,
+  "eventual_writes_accounted": 100000,
+  "enqueue_seconds": 0.403393,
+  "write_seconds": 1.257303,
+  "requested_enqueue_rate": 123948.729,
+  "stored_rows_per_second": 39767.649,
+  "eventual_flush_ok": true,
+  "writer": {
+    "queued": 0,
+    "written": 100000,
+    "dropped": 0,
+    "failed": 0,
+    "flush_timeouts": 0,
+    "last_error": ""
+  },
+  "storage_during_writes": {
+    "database_bytes": 38100992,
+    "wal_bytes": 38657992,
+    "shm_bytes": 98304,
+    "sidecar_bytes": 38756296,
+    "wal_to_database_ratio": 1.014619,
+    "disk_total_bytes": 409006469120,
+    "disk_free_bytes": 238461558784,
+    "disk_used_ratio": 0.416974
+  },
+  "stored_rows": {
+    "requests": 50000,
+    "costs": 50000
+  },
+  "source_integrity": "ok",
+  "synthetic_latency_ms": {
+    "p50": 259.0,
+    "p95": 475.0,
+    "p99": 495.0
+  },
+  "backup_seconds": 0.332169,
+  "backup_database_bytes": 38100992,
+  "backup_sha256": "c93f36fe25be9bd458d26cea15a35c0cf8501e4ab1c6206515075e1d5e8e916e",
+  "backup_schema_versions": {
+    "cost": {
+      "version": 2,
+      "applied_at": 1795578608.3065112,
+      "description": "cost records linked to request attempts and budget leases"
+    },
+    "request_log": {
+      "version": 2,
+      "applied_at": 1795578608.3060338,
+      "description": "request log, attempt groups and replay bodies"
+    }
+  },
+  "restore_seconds": 0.774278,
+  "restore_integrity": "ok",
+  "restore_schema_versions": {
+    "cost": {
+      "version": 2,
+      "applied_at": 1795578608.3065112,
+      "description": "cost records linked to request attempts and budget leases"
+    },
+    "request_log": {
+      "version": 2,
+      "applied_at": 1795578608.3060338,
+      "description": "request log, attempt groups and replay bodies"
+    }
+  },
+  "restored_rows": {
+    "requests": 50000,
+    "costs": 50000
+  },
+  "reconciliation": {
+    "ok": true,
+    "cost_total": 18.0,
+    "linked_cost_total": 0.0,
+    "settled_lease_total": 0.0,
+    "unexplained_delta": 0.0,
+    "missing_request_rows": 0,
+    "successful_requests_without_cost": 0,
+    "settled_leases_without_cost": 0,
+    "duplicate_settlements": 0,
+    "by_source": [
+      {
+        "source": "actual",
+        "rows": 50000,
+        "cost": 18.0
+      }
+    ]
+  },
+  "gate": {
+    "passed": true,
+    "criteria": [
+      "flush completed",
+      "written+failed+dropped equals two writes per request",
+      "no dropped writes, failed writes or flush timeouts",
+      "request and cost row counts equal the input",
+      "backup and restore integrity_check both return ok",
+      "billing reconciliation reports ok"
+    ]
+  }
+}

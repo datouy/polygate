@@ -7,7 +7,7 @@
 - 支持：单个 polygate 服务实例，或共享一个 SQLite 数据库的受控进程组；Redis 提供跨进程 RPM、日/月配额和预算之外的准入共享。
 - 不承诺：多个节点通过 NFS/SMB 共同写同一个 SQLite 文件来实现高可用。
 - 不承诺：当前存储层可直接切换 PostgreSQL。该适配需要独立迁移、事务和测试。
-- Redis 失效时，RPM 与日/月配额按可观测的可用性优先策略降级；预算账本仍以 SQLite 为准。
+- Redis 失效时，RPM 与日/月配额按可观测的可用性优先策略降级；预算账本仍以 SQLite 为准。必须用 `polygate_quota_backend_available` 和 `/v1/status.quota_backend` 记录降级窗口，不能把跨进程配额漂移当作严格一致。
 
 ## 2. 生产启动检查
 
@@ -28,6 +28,7 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 | `POLYGATE_ADMIN_USERNAME` | 首次引导 owner 用户名，默认 `admin` |
 | `POLYGATE_ADMIN_PASSWORD` | 首次引导 owner 密码，至少 10 字符 |
 | `POLYGATE_DB_PATH` | SQLite 路径；容器中应位于持久卷 |
+| `POLYGATE_MIGRATION_BACKUP_DIR` | 可选；schema 升级前在线快照根目录，默认 `<db 目录>/backups` |
 | `POLYGATE_REDIS_URL` | 可选；由环境变量覆盖配置文件中的 Redis URL |
 | `POLYGATE_LOG_FORMAT` | 默认 `json`；可设 `text` |
 | `POLYGATE_OTEL_ENABLED` | 可选；设为 `1` 且安装 instrumentation 后启用 tracing |
@@ -90,6 +91,8 @@ python -m polygate.backup verify --backup backups/polygate-20261123
 
 建议把备份复制到不同的故障域，并执行定期恢复演练。只验证备份文件存在，不等于备份可恢复。
 
+应用升级使用独立的迁移前快照目录，原因是 schema 迁移开始后，普通“再备份一次”得到的已经是新结构。默认位置为 `<db 目录>/backups/schema-upgrades/`；`POLYGATE_MIGRATION_BACKUP_DIR` 可将其指向独立运维卷。该自动快照默认不包含主密钥，因为主密钥不随 schema 版本变化；如同时更换主密钥，仍必须单独执行密钥轮换与灾备流程。
+
 ### 4.2 恢复
 
 1. 停止 polygate 服务。
@@ -112,10 +115,10 @@ python -m polygate.backup restore \
 1. 运行备份和 `verify`。
 2. 在预发布库执行当前测试：`python -m pytest -q`。
 3. 停止服务，替换镜像/代码，保留 `data/` 目录。
-4. 启动并等待健康检查通过。
-5. 检查启动日志中的 schema 版本；旧库会自动登记/升级，新库被旧程序打开时会明确拒绝。
-6. 执行 `/readyz`、一个低成本对话请求、请求日志查询和管理员审计查询。
-7. 若失败，停止服务并按“恢复”步骤回退。
+4. 启动并等待健康检查通过。旧 schema 会在任何 store 迁移前自动创建并复查 `<db 目录>/backups/schema-upgrades/` 快照；备份失败、`integrity_check` 失败或发现未来 schema 时，服务拒绝启动。
+5. 检查启动日志、`/v1/status.schema_upgrade` 和 `schema_migrations`；记录上一版本 schema、目标 schema、备份目录及 SHA-256。
+6. 执行 `/readyz`、一个低成本对话请求、请求日志查询、账本对账和管理员审计查询。`GET /v1/billing/reconcile?days=7` 的 `unexplained_delta` 必须为 0。
+7. 若失败，停止服务。只在确认目标库路径后使用迁移前快照执行恢复；旧程序不能可靠读取已升级 schema 时不得通过改 `schema_migrations` 降级。
 
 ## 6. 可观测性与告警
 
@@ -136,10 +139,18 @@ python -m polygate.backup restore \
 | `polygate_sqlite_failed_writes_total` | 大于 0 说明写入失败；检查锁、磁盘和约束错误 |
 | `polygate_sqlite_flush_timeouts_total` | 大于 0 说明读等待队列超时 |
 | `polygate_sqlite_queue_size` | 持续高水位时扩容或拆分写入路径 |
+| `polygate_sqlite_database_bytes` | 跟踪主库增长与备份耗时；配合索引增长和请求量分析 |
+| `polygate_sqlite_wal_bytes` | WAL 持续增长通常表示长读事务、checkpoint 未完成或写负载过高 |
+| `polygate_sqlite_disk_free_bytes` | 低于业务安全水位时先停止扩容流量并转移备份；不得靠删除账本恢复空间 |
+| `polygate_sqlite_disk_used_ratio` | 建议 80% 告警、90% 触发发布/写入门禁 |
+| `polygate_quota_backend_available` | 为 0 表示 Redis 降级；记录窗口并按跨进程漂移策略处置 |
+| `polygate_quota_backend_failures_total` | 观察 Redis 故障频率；持续增长时检查网络和实例容量 |
+| `polygate_retention_runs_total` | `status="error"` 持续增加说明正文过期任务失败 |
+| `polygate_retention_rows_total` | 按 `kind=calls/request_bodies` 观察清理积压 |
 | `polygate_budget_settle_errors_total` | 预算结算失败；检查 SQLite 与租约 |
 | `polygate_budget_release_errors_total` | 失败请求释放租约异常 |
 
-建议对 5xx 比例、429 比例、熔断打开、SQLite drop/fail、磁盘剩余空间、备份是否按时完成和证书过期设置告警。
+建议对 5xx 比例、429 比例、熔断打开、SQLite drop/fail、WAL 增长、磁盘 80%/90% 水位、Redis 降级、保留任务失败、对账非零、备份是否按时完成和证书过期设置分级告警。`/v1/status` 的 `storage_health.writer` 与诊断页展示同一进程的队列、丢失、失败和 flush timeout，Prometheus 用于跨抓取留存证据。
 
 ## 7. 容量与负载检查
 
@@ -150,8 +161,31 @@ python -m polygate.backup restore \
 - P50/P95/P99 延迟。
 - SQLite queue、drop、failed、flush timeout。
 - CPU、内存、磁盘 I/O 与容器重启次数。
+- DB、WAL、SHM 大小与磁盘剩余空间；至少覆盖每小时 checkpoint、一次在线备份和一次恢复。
 
 SQLite 写入队列有上限；当磁盘阻塞时，系统会优先保持请求面可用并计入 dropped。看到 dropped 或 failed 后不能把它当作“正常高负载”，应调整磁盘、批量大小或部署边界。
+
+仓库提供了一个只使用临时目录和合成请求行的可重复演练，不访问任何 Provider，也不读取生产数据库：
+
+```powershell
+python scripts\sqlite_capacity_drill.py --rows 10000 --strict
+python scripts\sqlite_capacity_drill.py --rows 50000 --strict
+```
+
+输出包含 DB/WAL/SHM 大小、入队与写入耗时、writer 的 written/dropped/failed/flush timeout、备份 SHA-256、备份与恢复耗时、两侧 `integrity_check` 以及逐笔对账结果。当前工作树证据：
+
+| 合成请求 | 预期写操作 | 实际写操作 | dropped | 备份 | 恢复 | 严格门禁 |
+|---:|---:|---:|---:|---:|---:|---|
+| 10,000 | 20,000 | 20,000 | 0 | 0.103 s | 0.175 s | Pass |
+| 50,000 | 100,000 | 100,000 | 0 | 0.332 s | 0.774 s | Pass |
+| 100,000 同步突发 #1 | 200,000 | 102,136 | 97,864 | 0.335 s | 0.787 s | Fail |
+| 100,000 同步突发 #2 | 200,000 | 104,985 | 95,015 | 0.345 s | 0.756 s | Fail |
+
+原始 JSON 位于 `docs/production/evidence/`。100k 失败不是“稍慢”而是入队快于持久化：请求面可能继续返回成功，但日志/成本写入已经丢失；第二次复跑的对账还明确发现了 1 条成功请求缺少成本。发布门禁必须读取 `polygate_sqlite_dropped_writes_total`、`polygate_sqlite_failed_writes_total` 和 `/v1/status.storage_health.writer`。SQL 对账可发现 request 与 cost 只丢失一侧的情况，但两侧同时丢失时不会留下任何行，不能把 `reconcile.ok=true` 当成零丢失证明。
+
+后续仍应完成 10 万、50 万、100 万条分级演练；每档都要记录 DB/WAL 大小、吞吐、P95/P99、queue/drop/fail、在线备份与恢复耗时。每组测试使用临时库，不得拿生产库做破坏性试验。任意一档出现 dropped、失败写、恢复校验失败或 WAL 不受控增长，都不得扩大该单节点容量门禁。
+
+生产化方法、SLO、预算对账不变量、故障注入矩阵、Provider 兼容性矩阵和 FMEA 见 `docs/production/README.md`；发布前逐项复制并签核 `docs/production/go-no-go-checklist.md`。当前仓库状态只支持本地 Demo/Mock 的 Go 和受控单节点的 Conditional Go；真实 Provider、Docker/Linux 目标环境、Redis 跨进程降级和长期容量仍是 No-Go 或未认证。
 
 ## 8. 安全事件响应
 

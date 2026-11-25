@@ -1,0 +1,17 @@
+risk_id,domain,failure_mode,cause,effect,current_control,severity,occurrence,detectability,rpn,required_action,verification,status
+R-001,finance,budget overrun,estimate lower than actual usage,monthly overspend,lease and overage exposure,5,4,3,60,provider-side cap or lower estimate gap; alert overage,boundary and real billing,open
+R-002,accounting,unlinked ledger,missing ID or dropped write,cannot explain charge,correlated rows and reconcile endpoint,4,4,4,64,keep CSV export and external write-drop gate,50k reconcile,mitigated_local
+R-003,finance,unpriced model,pricing/alias absent,silent zero cost,strict fail-closed and advisory visibility,5,3,3,45,catalog review and pricing-revision audit,unpriced contract,mitigated_local
+R-004,reliability,duplicate upstream execution,response lost after send,double billing or side effects,outcome_unknown suppression,5,3,4,60,provider idempotency capability,counting fault server,mitigated_local
+R-005,persistence,dropped writes,queue full or slow disk,success response without log/cost,queue metrics and capacity gate,5,5,2,50,backpressure/shedding and readiness gate,100k drill failed gate,open
+R-006,time,period drift,container timezone differs,budget resets wrong,billing.timezone and IANA validation,3,3,3,27,product confirmation,month boundary test,mitigated_local
+R-007,reliability,stream hangs,deadline only before body,resource and lease retention,generator deadline and terminal state,4,3,3,36,long endurance test,slow SSE and disconnect,mitigated_local
+R-008,persistence,unbounded DB,retention off or large bodies,disk full/slow backup,bounded retention and storage gauges,4,4,3,48,policy owner and 1M-row drill,50k drill,partial
+R-009,compatibility,SDK mismatch,only partial protocol samples,client breakage,SDK contract plus raw HTTP,4,3,3,36,run in CI-approved SDK version,OpenAI SDK 2.41.1,mitigated_local
+R-010,reliability,Redis quota drift,fail-open across processes,quota overshoot,health/metrics,3,3,4,36,strict-Key policy or external limiter,multi-process outage,open
+R-011,observability,misleading stream terminal,truncated stream looks successful,false green SLO,terminal_state and stream metric,4,3,3,36,vendor terminal semantics matrix,timeout/disconnect/truncation,mitigated_local
+R-012,recovery,backup unrestorable,key/volume/schema mismatch,data loss,"manifest, integrity and safety snapshot",5,2,3,30,scheduled off-host restore drill,small and 50k restore,partial
+R-013,security,insecure production config,default key/no admin secret,unauthorized control,secure-mode startup rejection,5,3,2,30,secret manager and access review,startup rejection config,partial
+R-014,supply,provider concentration,one provider/key per model,model outage,weighted candidates when configured,4,4,3,48,at least two independent routes,real outage drill,open
+R-015,release,schema rollback outage,old binary rejects new schema,extended downtime,pre-upgrade snapshot and schema registry,4,3,3,36,old image rehearsal,restore rollback test,partial
+R-016,protocol,clean EOF without DONE,provider closes normally without terminal event,truncation detection ambiguity,terminal_state observability,4,3,3,36,provider capability policy,real provider probes,open
