@@ -4,7 +4,7 @@ import time
 from fastapi.testclient import TestClient
 
 from polygate.server import create_app
-from polygate.virtualkeys import hash_client_key
+from polygate.virtualkeys import VirtualKeyStore, hash_client_key, key_preview
 
 ADMIN = {"Authorization": "Bearer admin-secret"}
 
@@ -29,6 +29,9 @@ def test_virtual_key_lifecycle_and_hashed_storage(tmp_path):
                 "name": "billing",
                 "models": ["m"],
                 "rpm": 60,
+                "tpm": 12000,
+                "max_concurrency": 2,
+                "max_response_bytes": 65536,
                 "monthly_budget": 12,
                 "note": "billing service",
             },
@@ -42,7 +45,8 @@ def test_virtual_key_lifecycle_and_hashed_storage(tmp_path):
 
         connection = sqlite3.connect(db)
         row = connection.execute(
-            "SELECT key_hash,key_prefix,models_json,monthly_budget FROM client_keys WHERE id=?",
+            "SELECT key_hash,key_prefix,models_json,monthly_budget,tpm,"
+            "max_concurrency,max_response_bytes FROM client_keys WHERE id=?",
             (key_id,),
         ).fetchone()
         raw_rows = connection.execute("SELECT * FROM client_keys").fetchall()
@@ -51,6 +55,9 @@ def test_virtual_key_lifecycle_and_hashed_storage(tmp_path):
         assert row[1].endswith("…") and secret not in str(raw_rows)
         assert row[2] == '["m"]'
         assert row[3] == 12
+        assert row[4] == 12000
+        assert row[5] == 2
+        assert row[6] == 65536
 
         listed = client.get("/v1/client-keys", headers=ADMIN)
         assert listed.status_code == 200
@@ -117,3 +124,46 @@ def test_virtual_key_expiry_and_legacy_migration(tmp_path):
     raw = str(connection.execute("SELECT * FROM client_keys").fetchall())
     connection.close()
     assert "legacy-secret" not in raw
+
+
+def test_virtual_key_store_migrates_older_layout_before_indexes(tmp_path):
+    db = tmp_path / "older.db"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE client_keys (
+            id TEXT PRIMARY KEY,
+            key_hash TEXT NOT NULL UNIQUE,
+            key_prefix TEXT NOT NULL,
+            name TEXT NOT NULL,
+            models_json TEXT NOT NULL DEFAULT '[]',
+            rpm REAL NOT NULL DEFAULT 0,
+            rpm_burst REAL NOT NULL DEFAULT 0,
+            daily_calls INTEGER NOT NULL DEFAULT 0,
+            monthly_calls INTEGER NOT NULL DEFAULT 0,
+            monthly_budget REAL NOT NULL DEFAULT 0,
+            expires_at REAL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            last_used_at REAL,
+            revoked_at REAL,
+            rotated_at REAL
+        );
+        """
+    )
+    secret = "legacy-key"
+    connection.execute(
+        "INSERT INTO client_keys(id,key_hash,key_prefix,name,created_at) VALUES(?,?,?,?,?)",
+        ("old", hash_client_key(secret), key_preview(secret), "old", time.time()),
+    )
+    connection.commit()
+    connection.close()
+
+    store = VirtualKeyStore(str(db))
+    record = store.get("old")
+    assert record is not None
+    assert record.workspace == "default"
+    assert record.tpm == 0
+    assert record.max_concurrency == 0
+    assert record.max_response_bytes == 0
+    store.close()

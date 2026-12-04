@@ -30,7 +30,7 @@ class RateLimiter:
         self._buckets: dict[str, TokenBucket] = {}
         self._lock = threading.Lock()
 
-    def allow(self, key: str, rate: float, burst: float) -> bool:
+    def allow(self, key: str, rate: float, burst: float, cost: float = 1.0) -> bool:
         with self._lock:
             now = time.monotonic()
             # Bound memory when many short-lived virtual keys/providers appear.
@@ -45,7 +45,7 @@ class RateLimiter:
             if bucket is None:
                 bucket = TokenBucket(rate, burst)
                 self._buckets[key] = bucket
-        return bucket.allow()
+        return bucket.allow(cost=float(cost))
 
     def health_snapshot(self) -> dict:
         return {

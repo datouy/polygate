@@ -16,6 +16,9 @@ def test_parse_client_keys():
                 "name": "biz-a",
                 "models": ["m1"],
                 "rpm": 60,
+                "tpm": 1200,
+                "max_concurrency": 3,
+                "max_response_bytes": 1048576,
                 "daily_calls": 10,
                 "monthly_calls": 100,
                 "monthly_budget": 5.0,
@@ -30,6 +33,9 @@ def test_parse_client_keys():
     assert pol.name == "biz-a"
     assert pol.models == {"m1"}
     assert pol.rpm == 60
+    assert pol.tpm == 1200
+    assert pol.max_concurrency == 3
+    assert pol.max_response_bytes == 1048576
     assert pol.daily_calls == 10
     assert pol.monthly_budget == 5.0
     assert parse_client_keys({}) == {}
@@ -43,6 +49,43 @@ def test_quota_model_whitelist_and_rpm():
     assert "not allowed" in (checker.check_model(pol, "m2") or "")
     # RPM：burst 默认取 rpm，第一次应通过
     assert checker.check_rpm(pol, "a") is None
+
+
+def test_quota_tpm_cost_and_concurrency_slots():
+    from polygate.ratelimit import RateLimiter
+
+    limiter = RateLimiter()
+    checker = QuotaChecker(limiter=limiter)
+    policy = ClientPolicy(
+        name="team",
+        tpm=1_000,
+        max_concurrency=1,
+    )
+    payload = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 600}
+    assert checker.check_tpm(
+        policy,
+        "team",
+        payload,
+        {"default_max_output_tokens": 4096, "bytes_per_token": 2.0},
+        limiter=limiter,
+    ) is None
+    assert "tpm" in (
+        checker.check_tpm(
+            policy,
+            "team",
+            payload,
+            {"default_max_output_tokens": 4096, "bytes_per_token": 2.0},
+            limiter=limiter,
+        )
+        or ""
+    )
+    assert checker.acquire_concurrency(policy, "team") is True
+    assert checker.active_concurrency("team") == 1
+    assert checker.acquire_concurrency(policy, "team") is False
+    checker.release_concurrency(policy, "team")
+    assert checker.active_concurrency("team") == 0
+    assert checker.acquire_concurrency(policy, "team") is True
+    checker.release_concurrency(policy, "team")
 
 
 def test_quota_daily_monthly_budget(tmp_path):

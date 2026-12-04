@@ -19,7 +19,7 @@ SCHEMA_VERSIONS: dict[str, int] = {
     "budget": 2,
     "compatibility": 1,
     "config": 1,
-    "virtual_keys": 1,
+    "virtual_keys": 2,
     "secrets": 1,
     "governance": 1,
 }

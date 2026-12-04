@@ -55,6 +55,9 @@ class ManagedClientKey:
     rotated_at: float | None
     workspace: str = "default"
     department: str = ""
+    tpm: float = 0
+    max_concurrency: int = 0
+    max_response_bytes: int = 0
 
     def policy(self) -> ClientPolicy:
         return ClientPolicy(
@@ -62,6 +65,9 @@ class ManagedClientKey:
             models=set(self.models),
             rpm=self.rpm,
             rpm_burst=self.rpm_burst,
+            tpm=self.tpm,
+            max_concurrency=self.max_concurrency,
+            max_response_bytes=self.max_response_bytes,
             daily_calls=self.daily_calls,
             monthly_calls=self.monthly_calls,
             monthly_budget=self.monthly_budget,
@@ -78,6 +84,9 @@ class ManagedClientKey:
             "models": list(self.models),
             "rpm": self.rpm,
             "rpm_burst": self.rpm_burst,
+            "tpm": self.tpm,
+            "max_concurrency": self.max_concurrency,
+            "max_response_bytes": self.max_response_bytes,
             "daily_calls": self.daily_calls,
             "monthly_calls": self.monthly_calls,
             "monthly_budget": self.monthly_budget,
@@ -113,11 +122,11 @@ CREATE TABLE IF NOT EXISTS client_keys (
     revoked_at REAL,
     rotated_at REAL,
     workspace TEXT NOT NULL DEFAULT 'default',
-    department TEXT NOT NULL DEFAULT ''
+    department TEXT NOT NULL DEFAULT '',
+    tpm REAL NOT NULL DEFAULT 0,
+    max_concurrency INTEGER NOT NULL DEFAULT 0,
+    max_response_bytes INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_client_keys_active ON client_keys(revoked_at, expires_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_client_keys_workspace_name_active
-    ON client_keys(workspace,name) WHERE revoked_at IS NULL;
 """
 
 
@@ -139,9 +148,23 @@ class VirtualKeyStore:
                 self._conn.execute("ALTER TABLE client_keys ADD COLUMN workspace TEXT NOT NULL DEFAULT 'default'")
             if "department" not in cols:
                 self._conn.execute("ALTER TABLE client_keys ADD COLUMN department TEXT NOT NULL DEFAULT ''")
+            if "tpm" not in cols:
+                self._conn.execute("ALTER TABLE client_keys ADD COLUMN tpm REAL NOT NULL DEFAULT 0")
+            if "max_concurrency" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE client_keys ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 0"
+                )
+            if "max_response_bytes" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE client_keys ADD COLUMN max_response_bytes INTEGER NOT NULL DEFAULT 0"
+                )
             # Older databases enforced name uniqueness across every workspace.
             # Replace that index so the same logical team name may exist in
             # separate workspaces while names remain unique inside one.
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_client_keys_active "
+                "ON client_keys(revoked_at, expires_at)"
+            )
             self._conn.execute("DROP INDEX IF EXISTS idx_client_keys_name_active")
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_client_keys_workspace_name_active "
@@ -180,12 +203,16 @@ class VirtualKeyStore:
             rotated_at=float(row[15]) if row[15] is not None else None,
             workspace=str(row[16] or "default"),
             department=str(row[17] or ""),
+            tpm=float(row[18] or 0),
+            max_concurrency=int(row[19] or 0),
+            max_response_bytes=int(row[20] or 0),
         )
 
     _SELECT = (
         "SELECT id,key_hash,key_prefix,name,models_json,rpm,rpm_burst,daily_calls,"
         "monthly_calls,monthly_budget,expires_at,note,created_at,last_used_at,"
-        "revoked_at,rotated_at,workspace,department FROM client_keys"
+        "revoked_at,rotated_at,workspace,department,tpm,max_concurrency,"
+        "max_response_bytes FROM client_keys"
     )
 
     def _fetch(self, where: str = "", params: tuple[Any, ...] = ()) -> list[ManagedClientKey]:
@@ -202,6 +229,7 @@ class VirtualKeyStore:
                 "id", "key_hash", "key_prefix", "name", "models_json", "rpm", "rpm_burst",
                 "daily_calls", "monthly_calls", "monthly_budget", "expires_at", "note",
                 "created_at", "last_used_at", "revoked_at", "rotated_at", "workspace", "department",
+                "tpm", "max_concurrency", "max_response_bytes",
             ))) for item in rows]
         with self._lock:
             return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
@@ -236,6 +264,9 @@ class VirtualKeyStore:
         note: str,
         workspace: str,
         department: str,
+        tpm: float,
+        max_concurrency: int,
+        max_response_bytes: int,
     ) -> tuple[Any, ...]:
         now = time.time()
         return (
@@ -244,6 +275,7 @@ class VirtualKeyStore:
             float(rpm), float(rpm_burst), int(daily_calls), int(monthly_calls), float(monthly_budget),
             expires_at, str(note or ""), now, None, None, None,
             str(workspace or "default").strip() or "default", str(department or "").strip(),
+            float(tpm), int(max_concurrency), int(max_response_bytes),
         )
 
     def _insert(self, values: tuple[Any, ...]) -> ManagedClientKey:
@@ -251,6 +283,7 @@ class VirtualKeyStore:
             "id", "key_hash", "key_prefix", "name", "models_json", "rpm", "rpm_burst",
             "daily_calls", "monthly_calls", "monthly_budget", "expires_at", "note",
             "created_at", "last_used_at", "revoked_at", "rotated_at", "workspace", "department",
+            "tpm", "max_concurrency", "max_response_bytes",
         )
         item = dict(zip(names, values, strict=True))
         if self._conn is None:
@@ -297,6 +330,9 @@ class VirtualKeyStore:
         note: str = "",
         workspace: str = "default",
         department: str = "",
+        tpm: float = 0,
+        max_concurrency: int = 0,
+        max_response_bytes: int = 0,
         raw_key: str | None = None,
     ) -> tuple[ManagedClientKey, str]:
         secret = str(raw_key or new_client_key())
@@ -314,6 +350,9 @@ class VirtualKeyStore:
             note=note,
             workspace=workspace,
             department=department,
+            tpm=tpm,
+            max_concurrency=max_concurrency,
+            max_response_bytes=max_response_bytes,
         ))
         return record, secret
 
@@ -342,6 +381,9 @@ class VirtualKeyStore:
                     daily_calls=int(item.get("daily_calls") or 0),
                     monthly_calls=int(item.get("monthly_calls") or 0),
                     monthly_budget=float(item.get("monthly_budget") or 0),
+                    tpm=float(item.get("tpm") or 0),
+                    max_concurrency=int(item.get("max_concurrency") or 0),
+                    max_response_bytes=int(item.get("max_response_bytes") or 0),
                     note="Imported from legacy client_keys",
                     workspace=workspace,
                     department=department,
@@ -360,6 +402,7 @@ class VirtualKeyStore:
         for key in (
             "name", "models", "rpm", "rpm_burst", "daily_calls", "monthly_calls",
             "monthly_budget", "expires_at", "note", "workspace", "department",
+            "tpm", "max_concurrency", "max_response_bytes",
         ):
             if key in patch:
                 fields[key] = patch[key]
@@ -374,12 +417,15 @@ class VirtualKeyStore:
             fields["name"] = str(fields["name"] or "").strip()
             if not fields["name"]:
                 raise ValueError("name is required")
-        for key in ("rpm", "rpm_burst", "monthly_budget"):
+        for key in ("rpm", "rpm_burst", "tpm", "monthly_budget"):
             if key in fields:
                 fields[key] = float(fields[key] or 0)
-        for key in ("daily_calls", "monthly_calls"):
+        for key in ("daily_calls", "monthly_calls", "max_concurrency", "max_response_bytes"):
             if key in fields:
                 fields[key] = int(fields[key] or 0)
+        for key in ("tpm", "monthly_budget", "max_concurrency", "max_response_bytes"):
+            if key in fields and fields[key] < 0:
+                raise ValueError(f"{key} must be >= 0")
         if "expires_at" in fields and fields["expires_at"] is not None:
             fields["expires_at"] = float(fields["expires_at"])
         if "note" in fields:

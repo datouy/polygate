@@ -23,7 +23,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .budget import BudgetLedger, estimate_cost_upper_bound, has_positive_pricing
+from .budget import (
+    BudgetLedger,
+    estimate_cost_upper_bound,
+    estimate_tokens_upper_bound,
+    has_positive_pricing,
+)
 
 
 @dataclass
@@ -34,12 +39,25 @@ class ClientPolicy:
     models: set[str] = field(default_factory=set)  # 空 = 允许全部模型
     rpm: float = 0  # 每分钟请求上限，0 = 不限
     rpm_burst: float = 0  # 突发上限，0 = 取 rpm
+    tpm: float = 0  # 每分钟 token 上限，0 = 不限；请求前按保守上限预扣
+    max_concurrency: int = 0  # 同时进行的请求上限，0 = 不限（当前进程）
+    max_response_bytes: int = 0  # 允许回传给该客户端的响应体积，0 = 使用全局限制
     daily_calls: int = 0  # 每日逻辑请求上限，0 = 不限
     monthly_calls: int = 0  # 每月逻辑请求上限，0 = 不限
     monthly_budget: float = 0  # 每月成本上限（pricing 同币种），0 = 不限
     id: str = ""  # 托管虚拟 Key ID；兼容 YAML 时为空
     key_prefix: str = ""  # 只用于管理面板识别，不是完整 Key
     expires_at: float | None = None
+
+    @property
+    def quota_key(self) -> str:
+        """Stable internal identity for quotas and billing.
+
+        Display names are intentionally not unique across workspaces.  Managed
+        keys therefore use their database ID; legacy YAML keys fall back to the
+        historical name-based key.
+        """
+        return str(self.id or self.name or self.key_prefix or "")
 
 
 def parse_client_keys(auth_cfg: dict | None) -> dict[str, ClientPolicy]:
@@ -75,6 +93,9 @@ def parse_client_keys(auth_cfg: dict | None) -> dict[str, ClientPolicy]:
                 models=set(models) if isinstance(models, list) else set(),
                 rpm=float(item.get("rpm") or 0),
                 rpm_burst=float(item.get("rpm_burst") or item.get("rpm") or 0),
+                tpm=float(item.get("tpm") or 0),
+                max_concurrency=int(item.get("max_concurrency") or 0),
+                max_response_bytes=int(item.get("max_response_bytes") or 0),
                 daily_calls=int(item.get("daily_calls") or 0),
                 monthly_calls=int(item.get("monthly_calls") or 0),
                 monthly_budget=float(item.get("monthly_budget") or 0),
@@ -150,6 +171,8 @@ class QuotaChecker:
         _billing_zone(self._billing_timezone)
         self._usage_lock = threading.Lock()
         self._usage_cache: dict[str, dict] = {}
+        self._concurrency_lock = threading.Lock()
+        self._active_requests: dict[str, int] = {}
 
     def _usage_for(self, client: str, refresh: bool = False) -> dict:
         """按客户端/日/月加载持久化调用统计，再在进程内累加。
@@ -166,10 +189,10 @@ class QuotaChecker:
                     return cached
         loaded = {"day": day, "month": month, "daily": 0, "monthly": 0, "spent": 0.0}
         if self._store is not None:
-            loaded["daily"] = self._store.count_requests(client=client, since=day)
-            loaded["monthly"] = self._store.count_requests(client=client, since=month)
+            loaded["daily"] = self._store.count_requests(quota_key=client, since=day)
+            loaded["monthly"] = self._store.count_requests(quota_key=client, since=month)
         if self._cost is not None:
-            loaded["spent"] = self._cost.spend_since(client=client, since=month)
+            loaded["spent"] = self._cost.spend_since(quota_key=client, since=month)
         with self._usage_lock:
             if not refresh:
                 current = self._usage_cache.get(client)
@@ -246,7 +269,11 @@ class QuotaChecker:
             completion_is_relevant=completion_is_relevant,
         )
         period = _month_start_ts(timezone=self._billing_timezone)
-        baseline = self._cost.spend_since(client=client, since=period) if self._cost is not None else 0.0
+        baseline = (
+            self._cost.spend_since(quota_key=client, since=period)
+            if self._cost is not None
+            else 0.0
+        )
         if estimate <= 0:
             info = self._budget.usage(client, period, baseline)
             if str(cfg.get("mode", "strict")) == "strict" and not has_positive_pricing(pricing, model):
@@ -351,6 +378,72 @@ class QuotaChecker:
             return f"client rpm limit exceeded ({policy.rpm:g}/min)"
         return None
 
+    def check_tpm(
+        self,
+        policy: ClientPolicy,
+        client: str,
+        payload: dict | None,
+        settings: dict | None,
+        *,
+        completion_is_relevant: bool = True,
+        limiter=None,
+    ) -> str | None:
+        """Reserve conservative tokens before an upstream request.
+
+        The token bucket is shared by the configured memory/Redis backend.  A
+        request whose upper bound exceeds the full TPM budget can never fit in
+        the bucket and is rejected explicitly instead of waiting indefinitely.
+        """
+        limiter = limiter if limiter is not None else self._limiter
+        if not policy.tpm or policy.tpm <= 0 or limiter is None:
+            return None
+        cfg = settings or {}
+        estimated = estimate_tokens_upper_bound(
+            payload or {},
+            default_max_output_tokens=int(cfg.get("default_max_output_tokens", 4096)),
+            bytes_per_token=float(cfg.get("bytes_per_token", 2.0)),
+            completion_is_relevant=completion_is_relevant,
+        )
+        if estimated > policy.tpm:
+            return (
+                f"client tpm request estimate exceeds limit "
+                f"({estimated}/{policy.tpm:g})"
+            )
+        if not limiter.allow(
+            f"client-tpm:{client}",
+            policy.tpm / 60.0,
+            policy.tpm,
+            cost=estimated,
+        ):
+            return f"client tpm limit exceeded ({policy.tpm:g}/min)"
+        return None
+
+    def acquire_concurrency(self, policy: ClientPolicy, client: str) -> bool:
+        """Acquire one in-process slot for the full downstream request."""
+        limit = max(0, int(policy.max_concurrency or 0))
+        if limit <= 0:
+            return True
+        with self._concurrency_lock:
+            current = self._active_requests.get(client, 0)
+            if current >= limit:
+                return False
+            self._active_requests[client] = current + 1
+            return True
+
+    def release_concurrency(self, policy: ClientPolicy, client: str) -> None:
+        if not policy.max_concurrency or policy.max_concurrency <= 0:
+            return
+        with self._concurrency_lock:
+            current = self._active_requests.get(client, 0)
+            if current <= 1:
+                self._active_requests.pop(client, None)
+            else:
+                self._active_requests[client] = current - 1
+
+    def active_concurrency(self, client: str) -> int:
+        with self._concurrency_lock:
+            return int(self._active_requests.get(client, 0))
+
     def check_daily(self, policy: ClientPolicy, client: str) -> str | None:
         if not policy.daily_calls or policy.daily_calls <= 0:
             return None
@@ -378,7 +471,7 @@ class QuotaChecker:
             return None
         if self._budget is not None:
             period = _month_start_ts(timezone=self._billing_timezone)
-            baseline = self._cost.spend_since(client=client, since=period)
+            baseline = self._cost.spend_since(quota_key=client, since=period)
             used = self._budget.usage(client, period, baseline)["used"]
             if used >= policy.monthly_budget:
                 return f"client monthly budget exceeded ({used:.4f}/{policy.monthly_budget:g})"
@@ -419,7 +512,7 @@ class QuotaChecker:
         if self._cost is not None and policy.monthly_budget:
             if self._budget is not None:
                 period = _month_start_ts(timezone=self._billing_timezone)
-                baseline = self._cost.spend_since(client=client, since=period)
+                baseline = self._cost.spend_since(quota_key=client, since=period)
                 budget = self._budget.usage(client, period, baseline)
                 out["monthly_budget"] = {
                     "used": round(budget["used"], 6),

@@ -105,9 +105,12 @@ class RedisRateLimiter:
                 "last_error": self._last_error,
             }
 
-    def allow(self, key: str, rate: float, burst: float) -> bool:
+    def allow(self, key: str, rate: float, burst: float, cost: float = 1.0) -> bool:
         try:
-            result = self._script(keys=[f"polygate:rl:{key}"], args=[rate, burst, time.time(), 1.0])
+            result = self._script(
+                keys=[f"polygate:rl:{key}"],
+                args=[rate, burst, time.time(), max(0.0, float(cost))],
+            )
             self._record_success()
             return bool(int(result))
         except Exception as exc:
