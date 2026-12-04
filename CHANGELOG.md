@@ -6,6 +6,12 @@
 ## [Unreleased]
 
 ### 修复 Fixed
+- 预算预占不再因 `input/output` 为零而忽略 `per_request/per_image/per_character/per_document/per_second`，只配置非 token 价格的模型也会占用月预算。
+- 语音转写/翻译的 2xx 响应读取失败、非法 JSON 或超过客户端体积上限时标记 `outcome_unknown` 并禁止故障切换，避免一次上传被多个 Provider 重复转写和计费；已声明 `Content-Length` 的超限响应会提前关闭。
+- 极旧的 `costs` 表缺少 `client` 列时，索引创建不再早于补列迁移而阻止启动。
+- 重放与重放实验室现在受 `privacy.body_view_role` 约束，operator 无法在正文策略为 `owner` 时绕过脱敏读取历史请求。
+- 同名虚拟 Key 跨工作区不再共享 RPM、TPM、并发、日/月配额和月预算；内部使用稳定 Key ID，显示名继续用于管理界面与请求日志。
+- 缓存 token 统一兼容 `prompt_tokens_details`、`input_tokens_details`、Responses 嵌套 usage、响应根级 details 与 `usage.cached_tokens`。
 - 修复 SSE 解析中开始时间被循环变量覆盖的问题，流式请求延迟与 Prometheus 直方图恢复为真实毫秒/秒。
 - `limits.total_timeout` 现在覆盖已开始输出的完整 SSE/二进制流；超时产生一个 `request_timeout` 终态事件，不再无限继续读取。
 - 缺失或空 `messages` 返回 OpenAI 兼容 422；已配置但无健康路由的模型返回带 `Retry-After` 的 503，未知模型仍返回 404。
@@ -32,6 +38,10 @@
 - 配置发布和热加载会拒绝负数、NaN、无穷值及非数字的 `pricing.input/output`，避免错误定价降低预占或生成负成本。
 
 ### 变更 Changed
+- 请求日志 schema 升级到 v3、成本 schema 升级到 v4，新增稳定 `quota_key`；旧行自动以原显示名回填，保留历史配额口径。
+- 预算租约 SQLite 改为 `synchronous=FULL`，资金预占提交在网络/进程异常后具有与主账本一致的持久性目标。
+- `PUT /v1/config` 热更新支持 `privacy.body_view_role` 与 `privacy.retain_bodies`；模型路由更新未显式提交 pricing 时保留同 Provider/模型已有价格。
+- 能力路由默认 `strict`：旧路由仅隐式支持 `stream`，工具、JSON 与视觉能力必须声明；`permissive` 保留为临时兼容模式。
 - 预算模式新增 `strict|advisory`；strict 对无正价格模型的预算请求 fail-closed，缺 usage 时按预占上限生成 `estimated` 成本行，并暴露实际/超额。
 - 请求、成本、预算租约与每个 attempt 增加共同关联键，新增追加式预算事件和 `/v1/billing/reconcile`；旧成本行标记 `legacy_unlinked`，不重写历史。
 - schema 升级前自动创建并复查在线快照；备份失败、完整性失败或未来 schema 会在任何表结构修改前拒绝启动。回退旧程序需恢复该迁移前快照。
@@ -56,6 +66,9 @@
 - `stream_include_usage` 策略保持仅对 chat 注入，Responses 等扩展协议按自身字段透传。
 
 ### 新增 Added
+- 虚拟 Key 新增 TPM、进程内并发上限和单请求响应体上限，覆盖 JSON、二进制、SSE 与 multipart 响应路径。
+- 成本定价新增缓存输入 token 与 `per_request/per_image/per_second/per_character/per_document` 计费单位，并记录 `cached_prompt_tokens`、`billing_units_json` 与 `pricing_revision`。
+- 隐私策略支持正文查看最低角色与是否落库；viewer/operator/owner 的请求详情和 attempt 正文脱敏保持一致。
 - 新增 `scripts/sqlite_capacity_drill.py`，用真实 `BatchWriter`、`RequestLog`、`CostTracker`、Online Backup API、恢复与对账流程生成 10k/50k/100k 容量证据。10k/50k 严格门禁通过；两次 100k 同步突发都发生 dropped（200,000 个预期操作中分别写入 102,136 与 104,985），记录为不稳定的单节点背压边界。
 - 新增 `docs/production/`：单节点试点 SLO 与错误预算、预算对账不变量、故障注入矩阵、Provider 兼容性矩阵、FMEA 风险登记和 Go/No-Go 发布检查单。当前仅本地 Demo/Mock 为 Go，受控单节点试点为 Conditional Go，真实 Provider 生产与多节点 HA 为 No-Go。
 - `/v1/billing/reconcile` 逐笔核对请求、attempt、成本与预算租约，报告缺行、重复结算、来源和未解释差额。

@@ -117,6 +117,11 @@ docker compose --profile redis up -d --build
 db_path: polygate.db             # SQLite：用量持久化 + 配置覆盖（留空则禁用）· persistence & config overrides
 stream_include_usage: true       # 流式自动注入 include_usage 统计 token（部分厂商不兼容可关）· stream usage injection
 log_retention_days: 0            # 0=永久；>0 清空旧正文并删除旧 calls，保留成本/预算/请求元数据 · content retention
+routing:
+  capability_mode: strict        # strict 对未声明能力的路由 fail-closed；permissive 仅兼容旧配置
+privacy:
+  body_view_role: operator       # viewer/operator/owner 可读取请求正文与执行重放
+  retain_bodies: true            # false 时只保留元数据、状态、成本与预算关联
 limits:                          # 单次逻辑请求的容错预算 · per-request fault-tolerance budget
   total_timeout: 180             # 整个请求（含故障切换重试）的总超时（秒）· total timeout (s)
   max_attempts: 8                # 最多尝试的 Provider × Key 候选数 · max upstream attempts
@@ -141,8 +146,11 @@ health:                          # 健康检查与熔断 · health & circuit bre
 # redis:                          # 可选：Redis 分布式限流 · optional distributed rate limiting
 #   url: redis://127.0.0.1:6379/0
 
-pricing:                          # 成本定价（每百万 token 单价）· price per 1M tokens
+pricing:                          # token 单价按每百万；per_* 按请求/图片/秒/字符/文档计价
   deepseek-chat: { input: 2, output: 8 }
+  chat-with-request-fee: { input: 2, output: 8, per_request: 0.01 }
+  image-model: { per_request: 0.02, per_image: 0.08 }
+  tts-model: { per_character: 0.0001 }
   "*": { input: 0, output: 0 }    # 兜底默认价 · fallback price
 
 providers:
@@ -155,7 +163,10 @@ providers:
 models:
   - name: deepseek-chat           # 对外暴露的模型名 · exposed model name
     providers:
-      - { provider: deepseek, model: deepseek-chat, weight: 1 }
+      - provider: deepseek
+        model: deepseek-chat
+        weight: 1
+        pricing: { cached_input: 0.5 }    # 路由级价格覆盖模型默认值
 
   - name: chat-fallback           # 故障切换示例 · failover example
     providers:
@@ -177,6 +188,8 @@ models:
 > 面板里改的 URL / Key **只进 SQLite，不写回 config.yaml**；想恢复 yaml 原值，点面板「重置为 yaml 配置」或调 `DELETE /v1/config`。
 >
 > Provider Key 在覆盖库中只保存加密密文和版本化引用。旧版本留在 `config_overrides` 中的明文会在启动时迁移；虚拟 Key 的旧 `auth.client_keys` 会迁移为哈希记录。
+
+虚拟 Key 由管理 API/面板创建，支持模型白名单、RPM、TPM、进程内并发上限、响应体上限、日/月调用数、月预算和到期时间。配额与预算内部使用 Key 的稳定 ID，名称仅用于界面和请求日志，因此不同工作区可以安全复用同名 Key。
 
 ### 各 Provider 官方 OpenAI 兼容地址 · Provider base URLs
 
@@ -342,7 +355,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"chat-fallback","messages":[{"role":"user","content":"查天气"}]}'
 ```
 
-请求体也可传 `"polygate_requirements": ["tools", "json"]`。控制头与字段只供网关筛选，不会转发给上游。为兼容旧配置，**未声明 `capabilities` 的路由不会参与筛选**；一旦声明，就必须满足请求的全部能力要求。
+请求体也可传 `"polygate_requirements": ["tools", "json"]`。控制头与字段只供网关筛选，不会转发给上游。默认 `routing.capability_mode: strict`：未声明能力的旧路由只隐式支持 `stream`，`tools/json/vision` 等能力必须显式声明；临时兼容历史路由时可切换为 `permissive`，此时未声明能力的路由不会参与能力筛选。
 
 ### 重放实验室与兼容性矩阵 · Replay lab & compatibility matrix
 
@@ -364,15 +377,15 @@ curl -X POST http://127.0.0.1:8000/v1/compatibility/run \
   -d '{"models":["chat-fallback"],"probes":["chat","stream_usage","tools","json"]}'
 ```
 
-可用探针为 `chat`、`stream_usage`、`tools`、`json`、`models`；结果持久化后由 `GET /v1/compatibility` 读取。`stream_usage` 成功会归一化为路由能力 `stream`，`models` 只是 `/models` 端点诊断，不作为路由能力。矩阵一次最多执行 200 次上游调用；管理台可在确认 diff 后把成功结果并入对应路由的 `capabilities`。重放和兼容性探测都会产生**真实上游请求与费用**，并绕过虚拟 Key 的配额/预算限制；重放成本以 `replay-lab` 客户端名记账，矩阵属于管理员诊断，不进入虚拟 Key 预算账本。
+可用探针为 `chat`、`stream_usage`、`tools`、`json`、`models`；结果持久化后由 `GET /v1/compatibility` 读取。`stream_usage` 成功会归一化为路由能力 `stream`，`models` 只是 `/models` 端点诊断，不作为路由能力。矩阵一次最多执行 200 次上游调用；管理台可在确认 diff 后把成功结果并入对应路由的 `capabilities`。重放和兼容性探测都会产生**真实上游请求与费用**，并绕过虚拟 Key 的配额/预算限制；重放成本以 `replay-lab` 客户端名记账，矩阵属于管理员诊断，不进入虚拟 Key 预算账本。重放会读取历史正文，因此同样要求当前管理员达到 `privacy.body_view_role`；正文策略为 `owner` 时 operator 不能通过重放绕过脱敏。
 
 ### 预算账本 · Budget ledger
 
-`auth.client_keys[].monthly_budget` 仍是每个业务方的预算策略。配置 `db_path` 后，预算会走 SQLite 租约账本：请求前按序列化请求体积、`bytes_per_token` 和最大输出 token 估算成本上限，使用 `BEGIN IMMEDIATE` 原子检查并预占；请求结束后按上游 usage 结算。上游未返回 usage 时，按预占上限保守结算。
+`auth.client_keys[].monthly_budget` 仍是每个业务方的预算策略。配置 `db_path` 后，预算会走 SQLite 租约账本：请求前按序列化请求体积、`bytes_per_token`、最大输出 token 以及请求中可识别的非 token 单位估算成本上限，使用 `BEGIN IMMEDIATE` 原子检查并预占；请求结束后按上游 usage 和实际计费单位结算。上游未返回 usage 时，按预占上限保守结算。预算租约使用 `synchronous=FULL`，与主账本一致。
 
 `budget.mode: strict` 会在创建预算 Key 的请求使用未定价模型时拒绝调用；`advisory` 只记录并允许调用。两者都不会改变既有 OpenAI 响应结构。由上游实际 usage 超过估算造成的超额会保留在 `actual`、`overage` 和成本明细中，下一次请求再按已结算用量拦截。
 
-该预占是**基于 pricing 的保守估算**，不是精确 tokenizer 上界，也不覆盖按分钟、图片、音频时长等非 token 计价。实际 usage 高于估算时仍可能超过预算，超出部分会计入已用成本。`reservation_ttl` 应大于单次请求的 `limits.total_timeout`，异常中断的租约到期后自动失效。若需要按 token 精确控制，请同时让上游返回 usage（流式建议保留 `stream_include_usage: true`）。
+该预占是**基于 pricing 的保守估算**，不是精确 tokenizer 或媒体解析器：`per_request`、`per_image`、请求中的字符数、文档数和显式 `duration_seconds` 会计入预占，但无法从普通音频文件可靠推导输入时长，`per_second` 在缺少时长字段时仍可能低估。实际 usage 高于估算时仍可能超过预算，超出部分会计入已用成本。`reservation_ttl` 应大于单次请求的 `limits.total_timeout`，异常中断的租约到期后自动失效。若需要按 token 精确控制，请同时让上游返回 usage（流式建议保留 `stream_include_usage: true`）。
 
 请求日志、成本和预算租约使用共同的 `logical_id`、`req_id` 与 `lease_id` 关联。新成本行记录 `actual`、`estimated` 或 `unreported_usage` 来源及 `pricing_revision`；旧行明确标记 `legacy_unlinked`。对账接口应返回 `unexplained_delta: 0`，发现非零时先停止扩大预算流量：
 
@@ -538,7 +551,7 @@ python -m pip install -r requirements-dev.lock.txt
 python -m pytest -q
 ```
 
-覆盖：配置展开、路由/故障切换、多 Key 401/429 语义、已发送但结果未知时禁止重复执行、流总截止与 `done/timeout/client_disconnected/upstream_error/protocol_error` 终态、限流（内存/Redis）、熔断三态、SQLite 持久化与 schema v1→v2 升级回滚、在线写入期间备份与活跃写连接恢复拒绝、Prometheus、结构化日志脱敏、预算/成本/租约逐笔对账、正文保留、请求日志与 attempt 聚合、Provider 密钥加密/迁移、虚拟 Key、账号 RBAC/CSRF/审计/配置回滚，以及 Mock 上游下的对话、Responses SSE、Embeddings、图像、语音转写/翻译/TTS、Rerank 与重放。OpenAI Python SDK 2.41.1 合同测试单独覆盖 Chat、流式 Chat、Responses、Embeddings、404 与 422 错误映射。
+覆盖：配置展开、路由/故障切换、多 Key 401/429 语义、已发送但结果未知时禁止重复执行、流总截止与 `done/timeout/client_disconnected/upstream_error/protocol_error` 终态、限流（内存/Redis）、熔断三态、SQLite 持久化与 schema v1→v4 升级回滚、在线写入期间备份与活跃写连接恢复拒绝、Prometheus、结构化日志脱敏、预算/成本/租约逐笔对账、正文保留、请求日志与 attempt 聚合、Provider 密钥加密/迁移、虚拟 Key 跨工作区同名隔离、账号 RBAC/CSRF/审计/配置回滚，以及 Mock 上游下的对话、Responses SSE、Embeddings、图像、语音转写/翻译/TTS、Rerank 与重放。OpenAI Python SDK 2.41.1 合同测试单独覆盖 Chat、流式 Chat、Responses、Embeddings、404 与 422 错误映射。
 
 测试结果由 CI 动态生成（见上方徽章）；Redis 相关用例在本机未装/未启动 Redis 时自动跳过。
 

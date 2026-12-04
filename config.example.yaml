@@ -15,6 +15,19 @@ stream_include_usage: true
 # requests 元数据、costs 成本行、budget 租约与事件会保留，避免破坏配额和审计历史。
 log_retention_days: 0
 
+# 能力路由默认 fail-closed：未声明 capabilities 的旧路由只隐式支持 stream；
+# tools/json/vision 必须显式声明。临时兼容旧路由可改为 permissive。
+routing:
+  capability_mode: strict
+
+# 请求正文可见性与落库策略。
+# body_view_role: viewer | operator | owner；重放接口同样受此限制。
+# retain_bodies=false 时仍保存请求元数据、状态、attempt、成本与预算关联，
+# 但 request_json / response_json / error 不入库。
+privacy:
+  body_view_role: operator
+  retain_bodies: true
+
 # 单次逻辑请求的容错预算（含故障切换重试）
 limits:
   total_timeout: 180     # 整个请求（含重试）总超时（秒）
@@ -63,7 +76,9 @@ health:
 # redis:
 #   url: redis://127.0.0.1:6379/0
 
-# 成本记账定价（单位：每百万 token 的价格，按你的币种统一即可）
+# 成本记账定价。input/output/cached_input 的单位是“每百万 token”；
+# per_request/per_image/per_second/per_character/per_document 是按对应计费单位的价格。
+# 请求开始时，预算账本会把 token 与非 token 单位一起按配置量保守预占。
 # key 为配置里的模型名，"*" 为兜底默认价
 pricing:
   deepseek-chat: { input: 2, output: 8 }
@@ -71,6 +86,8 @@ pricing:
   qwen-plus: { input: 0.8, output: 2 }
   glm-4-flash: { input: 0, output: 0 }
   moonshot-v1-8k: { input: 12, output: 12 }
+  image-per-request: { per_request: 0.02, per_image: 0.08 }
+  tts-per-character: { per_character: 0.0001 }
   "*": { input: 0, output: 0 }
 
 providers:
@@ -131,10 +148,19 @@ models:
   # 多 Provider 故障切换示例：优先 deepseek（权重 3），失败自动切 qwen（权重 1）
   - name: chat-fallback
     # capabilities 可以写在模型级（应用到全部路由）或每个 provider 路由级。
-    # 未声明 capabilities 的路由视为兼容全部请求；声明后只在满足工具/JSON/视觉等要求时使用。
+    # strict 模式下，未声明 capabilities 的旧路由只隐式支持 stream；
+    # tools/json/vision 必须显式声明。临时兼容旧路由可配置 routing.capability_mode=permissive。
     providers:
       - { provider: deepseek, model: deepseek-chat, weight: 3 }  # 可加 capabilities: [stream, tools, json]
       - { provider: qwen, model: qwen-plus, weight: 1 }         # 可加 capabilities: [stream, tools]
+
+  # 路由级价格会覆盖 pricing 中同名模型的字段；只写需要覆盖的单位。
+  - name: image-route-price
+    kind: images
+    providers:
+      - provider: openai
+        model: gpt-image-1
+        pricing: { per_request: 0.02, per_image: 0.08 }
 
   # Embeddings 模型（kind: embeddings，走 /v1/embeddings 统一转发）
   - name: qwen-text-embedding-v3
