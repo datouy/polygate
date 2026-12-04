@@ -157,6 +157,85 @@ def test_budget_mode_can_be_saved_and_invalid_mode_is_rejected():
         assert rejected.json()["error"]["type"] == "invalid_request_error"
 
 
+def test_capability_mode_can_be_saved_and_invalid_mode_is_rejected():
+    app = create_app(_cfg())
+    with TestClient(app) as c:
+        assert c.get("/v1/config").json()["routing"]["capability_mode"] == "strict"
+        saved = c.put("/v1/config", json={"routing": {"capability_mode": "permissive"}})
+        assert saved.status_code == 200, saved.text
+        assert c.get("/v1/config").json()["routing"]["capability_mode"] == "permissive"
+
+        rejected = c.put("/v1/config", json={"routing": {"capability_mode": "unsafe"}})
+        assert rejected.status_code == 422
+
+
+def test_privacy_can_be_saved_and_invalid_role_is_rejected():
+    app = create_app(_cfg())
+    with TestClient(app) as c:
+        saved = c.put(
+            "/v1/config",
+            json={"privacy": {"body_view_role": "owner", "retain_bodies": False}},
+        )
+        assert saved.status_code == 200, saved.text
+        assert c.get("/v1/config").json()["privacy"] == {
+            "body_view_role": "owner",
+            "retain_bodies": False,
+        }
+
+        rejected = c.put(
+            "/v1/config",
+            json={"privacy": {"body_view_role": "invalid"}},
+        )
+        assert rejected.status_code == 422
+
+
+def test_model_update_preserves_route_pricing():
+    app = create_app(_cfg())
+    pricing = {
+        "input": 1,
+        "output": 2,
+        "cached_input": 0.5,
+        "per_request": 0.01,
+        "per_image": 0.2,
+        "per_second": 0.3,
+        "per_character": 0.0001,
+        "per_document": 0.4,
+    }
+    with TestClient(app) as c:
+        saved = c.put(
+            "/v1/config",
+            json={
+                "models": [
+                    {
+                        "name": "m",
+                        "providers": [
+                            {"provider": "mock", "model": "m", "pricing": pricing}
+                        ],
+                    }
+                ]
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        updated = c.put(
+            "/v1/config",
+            json={
+                "models": [
+                    {
+                        "name": "m",
+                        "providers": [
+                            {"provider": "mock", "model": "m", "weight": 2}
+                        ],
+                    }
+                ]
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        route = c.get("/v1/config").json()["models"][0]["routes"][0]
+        assert route["weight"] == 2
+        assert route["pricing"] == pricing
+
+
 def test_config_rejects_invalid_typed_patch():
     app = create_app(_cfg())
     with TestClient(app) as c:

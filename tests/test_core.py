@@ -46,6 +46,42 @@ def test_router_skips_provider_without_key():
     assert cands[0].provider_name == "b"
 
 
+def test_router_strict_capabilities_do_not_infer_tools_json_or_vision():
+    providers = {
+        "legacy": Provider("legacy", "http://legacy/v1", ["legacy-key"]),
+        "tools": Provider("tools", "http://tools/v1", ["tools-key"]),
+    }
+    models = {
+        "m": [
+            Route("legacy", "m", 1.0),
+            Route("tools", "m", 1.0, frozenset({"stream", "tools"})),
+        ]
+    }
+    strict = Router(providers, models, {"m": "chat"}, "strict")
+    assert {c.provider_name for c in strict.candidates("m", {"stream"})} == {"legacy", "tools"}
+    assert {c.provider_name for c in strict.candidates("m", {"tools"})} == {"tools"}
+    assert strict.candidates("m", {"json"}) == []
+    assert strict.candidates("m", {"vision"}) == []
+
+    permissive = Router(providers, models, {"m": "chat"}, "permissive")
+    assert {c.provider_name for c in permissive.candidates("m", {"tools"})} == {"legacy", "tools"}
+
+
+def test_runtime_defaults_to_strict_capability_routing_and_rejects_bad_mode():
+    from polygate.runtime import RuntimeState
+
+    state = RuntimeState({"providers": {}, "models": []})
+    assert state.capability_mode == "strict"
+    with pytest.raises(ValueError, match="routing.capability_mode"):
+        RuntimeState(
+            {
+                "providers": {},
+                "models": [],
+                "routing": {"capability_mode": "unsafe"},
+            }
+        )
+
+
 def test_retryable():
     assert is_retryable(None)
     assert is_retryable(429)

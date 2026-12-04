@@ -21,31 +21,102 @@ CREATE TABLE IF NOT EXISTS costs (
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cost REAL NOT NULL DEFAULT 0,
     client TEXT NOT NULL DEFAULT '',
+    quota_key TEXT NOT NULL DEFAULT '',
     req_id TEXT NOT NULL DEFAULT '',
     logical_id TEXT NOT NULL DEFAULT '',
     lease_id TEXT NOT NULL DEFAULT '',
     cost_source TEXT NOT NULL DEFAULT 'legacy_unlinked',
-    pricing_revision TEXT NOT NULL DEFAULT ''
+    pricing_revision TEXT NOT NULL DEFAULT '',
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    billing_units_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_costs_key ON costs(key_label);
 CREATE INDEX IF NOT EXISTS idx_costs_ts ON costs(ts);
-CREATE INDEX IF NOT EXISTS idx_costs_client_ts ON costs(client, ts);
 """
 
 
-def compute_cost(prompt_tokens: int, completion_tokens: int, pricing: dict, model: str) -> float:
-    """根据 token 数与定价（每百万 token 价格）计算成本。"""
+PRICING_FIELDS = (
+    "input",
+    "output",
+    "cached_input",
+    "per_request",
+    "per_image",
+    "per_second",
+    "per_character",
+    "per_document",
+)
+
+
+def effective_pricing_entry(
+    pricing: dict,
+    model: str,
+    route_pricing: dict | None = None,
+) -> dict:
+    """Merge model defaults with a selected route's price override."""
+    base = pricing.get(model) or pricing.get("*") or {}
+    merged = dict(base) if isinstance(base, dict) else {}
+    if isinstance(route_pricing, dict):
+        merged.update(route_pricing)
+    return merged
+
+
+def worst_case_pricing(
+    pricing: dict,
+    model: str,
+    route_prices: list[dict] | None = None,
+) -> dict:
+    """Return a component-wise maximum price entry for budget reservation."""
+    entries = [effective_pricing_entry(pricing, model)]
+    entries.extend(price for price in (route_prices or []) if isinstance(price, dict))
+    out: dict[str, float] = {}
+    for entry in entries:
+        for field in PRICING_FIELDS:
+            try:
+                value = float(entry.get(field, 0) or 0)
+            except (TypeError, ValueError):
+                value = 0.0
+            out[field] = max(out.get(field, 0.0), value)
+    return {model: out}
+
+
+def compute_cost(
+    prompt_tokens: int,
+    completion_tokens: int,
+    pricing: dict,
+    model: str,
+    *,
+    route_pricing: dict | None = None,
+    units: dict | None = None,
+    cached_prompt_tokens: int = 0,
+) -> float:
+    """Compute token and non-token charges for one selected route."""
     p = pricing.get(model) or pricing.get("*")
-    if not p:
+    if isinstance(route_pricing, dict):
+        p = {**(p if isinstance(p, dict) else {}), **route_pricing}
+    if not isinstance(p, dict) or not p:
         return 0.0
+    cached = min(max(0, int(cached_prompt_tokens)), max(0, int(prompt_tokens)))
+    uncached = max(0, int(prompt_tokens) - cached)
     in_price = float(p.get("input", 0) or 0) / 1_000_000
+    cached_in_price = float(p.get("cached_input", p.get("input", 0)) or 0) / 1_000_000
     out_price = float(p.get("output", 0) or 0) / 1_000_000
-    return prompt_tokens * in_price + completion_tokens * out_price
+    unit_values = units or {}
+    total = uncached * in_price + cached * cached_in_price + completion_tokens * out_price
+    total += float(unit_values.get("requests", 0) or 0) * float(p.get("per_request", 0) or 0)
+    total += float(unit_values.get("images", 0) or 0) * float(p.get("per_image", 0) or 0)
+    total += float(unit_values.get("seconds", 0) or 0) * float(p.get("per_second", 0) or 0)
+    total += float(unit_values.get("characters", 0) or 0) * float(p.get("per_character", 0) or 0)
+    total += float(unit_values.get("documents", 0) or 0) * float(p.get("per_document", 0) or 0)
+    return total
 
 
-def pricing_revision(pricing: dict, model: str) -> str:
+def pricing_revision(
+    pricing: dict,
+    model: str,
+    route_pricing: dict | None = None,
+) -> str:
     """Return a stable identifier for the pricing entry used by one charge."""
-    entry = pricing.get(model) or pricing.get("*") or {}
+    entry = effective_pricing_entry(pricing, model, route_pricing)
     try:
         raw = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     except (TypeError, ValueError):
@@ -81,6 +152,10 @@ class CostTracker:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(costs)")}
             if "client" not in cols:
                 self._conn.execute("ALTER TABLE costs ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+            if "quota_key" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE costs ADD COLUMN quota_key TEXT NOT NULL DEFAULT ''"
+                )
             for column in ("req_id", "logical_id", "lease_id", "pricing_revision"):
                 if column not in cols:
                     self._conn.execute(
@@ -91,44 +166,66 @@ class CostTracker:
                     "ALTER TABLE costs ADD COLUMN cost_source TEXT NOT NULL "
                     "DEFAULT 'legacy_unlinked'"
                 )
-            try:
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_client_ts ON costs(client, ts)")
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_req_id ON costs(req_id)")
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_logical_id ON costs(logical_id)")
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_lease_id ON costs(lease_id)")
-            except Exception:
-                pass
+            if "cached_prompt_tokens" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE costs ADD COLUMN cached_prompt_tokens INTEGER NOT NULL DEFAULT 0"
+                )
+            if "billing_units_json" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE costs ADD COLUMN billing_units_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_client_ts ON costs(client, ts)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_req_id ON costs(req_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_logical_id ON costs(logical_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_lease_id ON costs(lease_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_costs_quota_ts ON costs(quota_key, ts)")
+            self._conn.execute("UPDATE costs SET quota_key=client WHERE quota_key=''")
             self._conn.commit()
 
     def add(
         self, key_label: str, model: str, prompt: int, completion: int, cost: float,
         client: str = "", *, ts: float | None = None, req_id: str = "",
         logical_id: str = "", lease_id: str = "", cost_source: str = "actual",
-        pricing_revision: str = "",
-    ) -> None:
+        pricing_revision: str = "", cached_prompt_tokens: int = 0,
+        billing_units: dict | None = None, quota_key: str = "",
+    ) -> bool:
         source = cost_source if cost_source in {"actual", "estimated", "unreported_usage", "legacy_unlinked"} else "unreported_usage"
         sql = (
-            "INSERT INTO costs(ts,key_label,model,prompt_tokens,completion_tokens,cost,client,"
-            "req_id,logical_id,lease_id,cost_source,pricing_revision) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+            "INSERT INTO costs(ts,key_label,model,prompt_tokens,completion_tokens,cost,client,quota_key,"
+            "req_id,logical_id,lease_id,cost_source,pricing_revision,"
+            "cached_prompt_tokens,billing_units_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         )
         params = (
             float(ts if ts is not None else time.time()), key_label, model, int(prompt),
-            int(completion), float(cost), client or "", req_id or "", logical_id or "",
-            lease_id or "", source, pricing_revision or "",
+            int(completion), float(cost), client or "", quota_key or client or "", req_id or "", logical_id or "",
+            lease_id or "", source, pricing_revision or "", int(cached_prompt_tokens),
+            json.dumps(billing_units or {}, ensure_ascii=False, separators=(",", ":")),
         )
         if self._writer is not None:
-            self._writer.enqueue(sql, params)
-            return
+            return self._writer.write_sync(sql, params)
         with self._lock:
-            self._conn.execute(sql, params)
-            self._conn.commit()
+            try:
+                self._conn.execute(sql, params)
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                return False
 
-    def spend_since(self, client: str | None = None, since: float | None = None) -> float:
+    def spend_since(
+        self,
+        client: str | None = None,
+        since: float | None = None,
+        *,
+        quota_key: str | None = None,
+    ) -> float:
         """统计某客户端自 since 以来的累计成本（预算检查用）。"""
         conds: list[str] = []
         params: list = []
-        if client:
+        if quota_key:
+            conds.append("quota_key = ?")
+            params.append(quota_key)
+        elif client:
             conds.append("client = ?")
             params.append(client)
         if since is not None:
@@ -161,8 +258,8 @@ class CostTracker:
             "FROM costs WHERE ts >= ? GROUP BY cost_source ORDER BY cost_source"
         )
         by_client_sql = (
-            "SELECT client, SUM(cost), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*) "
-            "FROM costs WHERE ts >= ? GROUP BY client ORDER BY SUM(cost) DESC"
+            "SELECT client, quota_key, SUM(cost), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*) "
+            "FROM costs WHERE ts >= ? GROUP BY client, quota_key ORDER BY SUM(cost) DESC"
         )
         params = (since,)
         if self._writer is not None:
@@ -205,10 +302,11 @@ class CostTracker:
             "by_client": [
                 {
                     "client": r[0] or "",
-                    "cost": round(r[1], 6),
-                    "prompt_tokens": r[2],
-                    "completion_tokens": r[3],
-                    "calls": r[4],
+                    "quota_key": r[1] or "",
+                    "cost": round(r[2], 6),
+                    "prompt_tokens": r[3],
+                    "completion_tokens": r[4],
+                    "calls": r[5],
                 }
                 for r in by_client
             ],

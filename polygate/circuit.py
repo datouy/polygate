@@ -20,9 +20,8 @@ class CircuitBreaker:
         half_open --(探测成功)--> closed
         half_open --(探测失败)--> open
 
-    主动健康探测（``record_probe``）在 **open** 状态下也能把熔断器闭合：
-    上游恢复后不应必须等真实业务请求撞上来才恢复，否则「熔断 → 跳过该 Provider
-    → 永不产生探测流量 → 永远不恢复」会形成死锁。
+    ``/models`` 一类轻量探测只证明网络可达，不能证明聊天、工具、JSON 等
+    业务能力已恢复。业务熔断器只能由真实的半开业务请求关闭。
     """
 
     def __init__(self, failure_threshold: int = 3, cooldown_sec: float = 30.0):
@@ -69,14 +68,11 @@ class CircuitBreaker:
         与业务流量（record_success/record_failure）分开：探测 **不会** 重置
         closed 状态下的业务失败计数（熔断应由真实请求流量驱动）。
 
-        但探测 **可以** 关闭一个处于 open 状态的熔断器：这是上游已恢复的
-        唯一信号来源，若不允许 open → closed 的迁移，熔断将无法自动恢复。
+        探测成功只说明端点可达，不能证明具体模型能力恢复，因此保持当前
+        业务状态不变。冷却后的真实业务请求会进入 half_open 完成恢复。
         """
         with self._lock:
             if success:
-                if self.state in ("open", "half_open"):
-                    self.consecutive_failures = 0
-                    self.state = "closed"
                 return
             # 探测失败：仅在 half_open 时重新计时；closed 状态下不因探测而熔断
             if self.state == "half_open":

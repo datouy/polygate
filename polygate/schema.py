@@ -15,7 +15,7 @@ from typing import Any
 SCHEMA_VERSIONS: dict[str, int] = {
     "usage": 1,
     "request_log": 3,
-    "cost": 2,
+    "cost": 4,
     "budget": 2,
     "compatibility": 1,
     "config": 1,

@@ -9,11 +9,37 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .alerts import Alerter
 from .circuit import CircuitBreaker, KeyBreaker
 from .clients import ClientPolicy, parse_client_keys
+from .cost import PRICING_FIELDS
 from .providers import Provider
 from .ratelimit import RateLimiter
 from .redislimiter import RedisRateLimiter
 from .router import Route, Router
 from .virtualkeys import ManagedClientKey, hash_client_key
+
+
+def _pricing_entry(value, label: str) -> dict[str, float]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object")
+    out: dict[str, float] = {}
+    unknown = sorted(set(value) - set(PRICING_FIELDS))
+    if unknown:
+        raise ValueError(f"{label} contains unsupported fields: {', '.join(unknown)}")
+    for field_name in PRICING_FIELDS:
+        raw_value = value.get(field_name, 0)
+        if raw_value is None or raw_value == "":
+            raw_value = 0
+        try:
+            price = float(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{label}.{field_name} must be a finite non-negative number"
+            ) from None
+        if not math.isfinite(price) or price < 0:
+            raise ValueError(f"{label}.{field_name} must be a finite non-negative number")
+        out[field_name] = price
+    return out
 
 
 def build(cfg: dict):
@@ -44,18 +70,25 @@ def build(cfg: dict):
     model_kinds: dict[str, str] = {}
     for m in (cfg.get("models") or []):
         name = m.get("name")
-        routes = [
-            Route(
-                provider=r.get("provider"),
-                model=r.get("model"),
-                weight=float(r.get("weight", 1.0)),
-                capabilities=frozenset(
-                    capability_set(m.get("capabilities")) | capability_set(r.get("capabilities"))
-                ),
+        routes = []
+        for index, r in enumerate(m.get("providers") or []):
+            if not r.get("provider") or not r.get("model"):
+                continue
+            routes.append(
+                Route(
+                    provider=r.get("provider"),
+                    model=r.get("model"),
+                    weight=float(r.get("weight", 1.0)),
+                    capabilities=frozenset(
+                        capability_set(m.get("capabilities"))
+                        | capability_set(r.get("capabilities"))
+                    ),
+                    pricing=_pricing_entry(
+                        r.get("pricing"),
+                        f"models.{name or '<unnamed>'}.providers[{index}].pricing",
+                    ),
+                )
             )
-            for r in (m.get("providers") or [])
-            if r.get("provider") and r.get("model")
-        ]
         if name and routes:
             models[name] = routes
             model_kinds[name] = m.get("kind", "chat")
@@ -69,26 +102,18 @@ def build(cfg: dict):
     pricing = cfg.get("pricing") or {}
     if not isinstance(pricing, dict):
         raise ValueError("pricing must be an object keyed by model name")
+    validated_pricing: dict[str, dict[str, float]] = {}
     for model_name, entry in pricing.items():
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError("pricing model names must be non-empty strings")
-        if not isinstance(entry, dict):
-            raise ValueError(f"pricing.{model_name} must be an object")
-        for field_name in ("input", "output"):
-            raw_value = entry.get(field_name, 0)
-            if raw_value is None or raw_value == "":
-                raw_value = 0
-            try:
-                price = float(raw_value)
-            except (TypeError, ValueError):
-                raise ValueError(
-                    f"pricing.{model_name}.{field_name} must be a finite non-negative number"
-                ) from None
-            if not math.isfinite(price) or price < 0:
-                raise ValueError(
-                    f"pricing.{model_name}.{field_name} must be a finite non-negative number"
-                )
-    return providers, models, model_kinds, rate_limits, pricing
+        validated_pricing[model_name] = _pricing_entry(entry, f"pricing.{model_name}")
+    routing = cfg.get("routing") or {}
+    if not isinstance(routing, dict):
+        raise ValueError("routing must be an object")
+    capability_mode = str(routing.get("capability_mode", "strict")).strip().lower()
+    if capability_mode not in {"strict", "permissive"}:
+        raise ValueError("routing.capability_mode must be 'strict' or 'permissive'")
+    return providers, models, model_kinds, rate_limits, validated_pricing, capability_mode
 
 
 def build_limiter(redis_cfg):
@@ -119,7 +144,10 @@ class RuntimeState:
         model_kinds: dict
         rate_limits: dict
         pricing: dict
+        capability_mode: str
         budget: dict
+        body_view_role: str
+        retain_bodies: bool
         router: Router
         health_enabled: bool
         health_interval: float
@@ -153,7 +181,14 @@ class RuntimeState:
         old_key_breakers = previous.key_breakers if previous else {}
         old_limiter = previous.limiter if previous else None
         old_alerter = previous.alerter if previous else None
-        (providers, models, model_kinds, rate_limits, pricing) = build(cfg)
+        (
+            providers,
+            models,
+            model_kinds,
+            rate_limits,
+            pricing,
+            capability_mode,
+        ) = build(cfg)
         raw_budget = cfg.get("budget") or {}
         if not isinstance(raw_budget, dict):
             raise ValueError("budget must be an object")
@@ -178,7 +213,14 @@ class RuntimeState:
             or not all(math.isfinite(budget[key]) for key in ("bytes_per_token", "reservation_ttl"))
         ):
             raise ValueError("budget values must be positive")
-        router = Router(providers, models)
+        privacy = cfg.get("privacy") or {}
+        if not isinstance(privacy, dict):
+            raise ValueError("privacy must be an object")
+        body_view_role = str(privacy.get("body_view_role", "operator")).strip().lower()
+        if body_view_role not in {"viewer", "operator", "owner"}:
+            raise ValueError("privacy.body_view_role must be viewer, operator, or owner")
+        retain_bodies = bool(privacy.get("retain_bodies", True))
+        router = Router(providers, models, model_kinds, capability_mode)
 
         health_cfg = cfg.get("health") or {}
         health_enabled = bool(health_cfg.get("enabled", True))
@@ -275,7 +317,9 @@ class RuntimeState:
         # requests.  A failed build above leaves the previous snapshot intact.
         self.current = self.Snapshot(
             providers=providers, models=models, model_kinds=model_kinds,
-            rate_limits=rate_limits, pricing=pricing, budget=budget, router=router,
+            rate_limits=rate_limits, pricing=pricing, capability_mode=capability_mode,
+            budget=budget, router=router,
+            body_view_role=body_view_role, retain_bodies=retain_bodies,
             health_enabled=health_enabled, health_interval=health_interval,
             circuits=circuits, key_breakers=key_breakers, gateway_key=gateway_key,
             admin_key=admin_key, client_keys=client_keys,
@@ -307,13 +351,19 @@ class RuntimeState:
                         {
                             "provider": r.provider, "model": r.model,
                             "weight": r.weight, "capabilities": sorted(r.capabilities),
+                            "pricing": dict(r.pricing),
                         }
                         for r in routes
                     ],
                 }
                 for name, routes in self.models.items()
             ],
+            "routing": {"capability_mode": self.capability_mode},
             "budget": dict(self.budget),
+            "privacy": {
+                "body_view_role": self.body_view_role,
+                "retain_bodies": self.retain_bodies,
+            },
             "presets": {
                 "deepseek": "https://api.deepseek.com",
                 "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",

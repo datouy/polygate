@@ -226,7 +226,15 @@ def merge_config(base: dict, overrides: dict) -> dict:
         for k, v in ov_auth.items():
             auth[k] = copy.deepcopy(v)
 
-    for section in ("alerting", "health", "pricing", "budget", "redis"):
+    for section in (
+        "alerting",
+        "health",
+        "pricing",
+        "budget",
+        "redis",
+        "routing",
+        "privacy",
+    ):
         if section in overrides and isinstance(overrides[section], dict):
             merged = result.setdefault(section, {})
             if isinstance(merged, dict):

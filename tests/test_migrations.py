@@ -118,8 +118,8 @@ def test_v1_upgrade_creates_verified_backup_and_can_roll_back(tmp_path):
         pass
 
     upgraded = schema_versions_for_path(db_path)
-    assert upgraded["request_log"]["version"] == 2
-    assert upgraded["cost"]["version"] == 2
+    assert upgraded["request_log"]["version"] == 3
+    assert upgraded["cost"]["version"] == 4
     assert upgraded["budget"]["version"] == 2
 
     conn = sqlite3.connect(db_path)
@@ -128,9 +128,20 @@ def test_v1_upgrade_creates_verified_backup_and_can_roll_back(tmp_path):
         cost_columns = {row[1] for row in conn.execute("PRAGMA table_info(costs)")}
         budget_columns = {row[1] for row in conn.execute("PRAGMA table_info(budget_leases)")}
         assert "delivery_state" in request_columns
-        assert {"req_id", "logical_id", "lease_id", "cost_source", "pricing_revision"} <= cost_columns
+        assert "quota_key" in request_columns
+        assert {
+            "quota_key",
+            "req_id",
+            "logical_id",
+            "lease_id",
+            "cost_source",
+            "pricing_revision",
+            "cached_prompt_tokens",
+            "billing_units_json",
+        } <= cost_columns
         assert {"logical_id", "settled_at", "settlement_source"} <= budget_columns
         assert conn.execute("SELECT cost_source FROM costs WHERE id=1").fetchone()[0] == "legacy_unlinked"
+        assert conn.execute("SELECT quota_key FROM costs WHERE id=1").fetchone()[0] == "legacy-client"
         assert conn.execute("SELECT delivery_state FROM requests WHERE id=1").fetchone()[0] == "legacy_unknown"
     finally:
         conn.close()

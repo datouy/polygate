@@ -82,6 +82,9 @@ class ClientKeyCreate(BaseModel):
     models: list[str] = Field(default_factory=list, max_length=200)
     rpm: float = Field(default=0, ge=0)
     rpm_burst: float = Field(default=0, ge=0)
+    tpm: float = Field(default=0, ge=0)
+    max_concurrency: int = Field(default=0, ge=0, le=100_000)
+    max_response_bytes: int = Field(default=0, ge=0, le=10 * 1024 * 1024 * 1024)
     daily_calls: int = Field(default=0, ge=0)
     monthly_calls: int = Field(default=0, ge=0)
     monthly_budget: float = Field(default=0, ge=0)
@@ -111,6 +114,9 @@ class ClientKeyPatch(BaseModel):
     models: list[str] | None = Field(default=None, max_length=200)
     rpm: float | None = Field(default=None, ge=0)
     rpm_burst: float | None = Field(default=None, ge=0)
+    tpm: float | None = Field(default=None, ge=0)
+    max_concurrency: int | None = Field(default=None, ge=0, le=100_000)
+    max_response_bytes: int | None = Field(default=None, ge=0, le=10 * 1024 * 1024 * 1024)
     daily_calls: int | None = Field(default=None, ge=0)
     monthly_calls: int | None = Field(default=None, ge=0)
     monthly_budget: float | None = Field(default=None, ge=0)
@@ -174,6 +180,19 @@ class ProviderPatch(BaseModel):
         return value
 
 
+class PricingPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input: float = Field(default=0, ge=0)
+    output: float = Field(default=0, ge=0)
+    cached_input: float = Field(default=0, ge=0)
+    per_request: float = Field(default=0, ge=0)
+    per_image: float = Field(default=0, ge=0)
+    per_second: float = Field(default=0, ge=0)
+    per_character: float = Field(default=0, ge=0)
+    per_document: float = Field(default=0, ge=0)
+
+
 class ModelRoutePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -181,6 +200,7 @@ class ModelRoutePatch(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     weight: float = Field(default=1, gt=0, le=1_000_000)
     capabilities: list[str] = Field(default_factory=list, max_length=100)
+    pricing: PricingPatch | None = None
 
     @field_validator("provider", "model")
     @classmethod
@@ -236,6 +256,19 @@ class BudgetPatch(BaseModel):
     reservation_ttl: float | None = Field(default=None, gt=0)
 
 
+class RoutingPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    capability_mode: Literal["strict", "permissive"] | None = None
+
+
+class PrivacyPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    body_view_role: Literal["viewer", "operator", "owner"] | None = None
+    retain_bodies: bool | None = None
+
+
 class AdminLoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -275,10 +308,18 @@ class ConfigPatch(BaseModel):
     providers: dict[str, ProviderPatch] = Field(default_factory=dict)
     models: list[ModelPatch] = Field(default_factory=list, max_length=1000)
     budget: BudgetPatch | None = None
+    routing: RoutingPatch | None = None
+    privacy: PrivacyPatch | None = None
 
     @model_validator(mode="after")
     def _has_change(self):
-        if not self.providers and not self.models and self.budget is None:
+        if (
+            not self.providers
+            and not self.models
+            and self.budget is None
+            and self.routing is None
+            and self.privacy is None
+        ):
             raise ValueError("at least one config change is required")
         names = [model.name for model in self.models]
         if len(names) != len(set(names)):
