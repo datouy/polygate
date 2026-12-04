@@ -9,15 +9,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
 _SENTINEL = object()
-_MAX_QUEUE = 100_000  # 写入队列上限：超过后丢弃写入，避免磁盘异常时内存无界增长
+_MAX_QUEUE = 100_000  # 有界队列；满时短暂背压，超时后显式失败并影响 readiness
+_ENQUEUE_TIMEOUT = max(0.0, float(os.environ.get("POLYGATE_SQLITE_ENQUEUE_TIMEOUT", "1.0")))
+_WRITE_TIMEOUT = max(0.1, float(os.environ.get("POLYGATE_SQLITE_WRITE_TIMEOUT", "10.0")))
 _LOG = logging.getLogger(__name__)
 
 
@@ -63,7 +67,9 @@ class BatchWriter:
         self._conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Accounting acknowledgements are meaningful only after a durable
+        # commit. FULL is intentionally conservative for this single-node DB.
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue(maxsize=_MAX_QUEUE)
@@ -73,6 +79,7 @@ class BatchWriter:
         self._failed = 0
         self._written = 0
         self._flush_timeouts = 0
+        self._backpressure = 0
         self._last_error = ""
         self._thread = threading.Thread(target=self._run, name="polygate-sqlite", daemon=True)
         self._thread.start()
@@ -88,8 +95,17 @@ class BatchWriter:
             return {
                 "queued": self._queue.qsize(), "written": self._written,
                 "dropped": self._dropped, "failed": self._failed,
-                "flush_timeouts": self._flush_timeouts, "last_error": self._last_error,
+                "flush_timeouts": self._flush_timeouts,
+                "backpressure": self._backpressure,
+                "last_error": self._last_error,
+                "healthy": not self._closed and not self._dropped and not self._failed and not self._flush_timeouts,
             }
+
+    @property
+    def healthy(self) -> bool:
+        """Whether no write has been lost or failed in this process."""
+        with self._stats_lock:
+            return not self._closed and not self._dropped and not self._failed and not self._flush_timeouts
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -117,12 +133,54 @@ class BatchWriter:
                 self._dropped += 1
             return False
         try:
-            self._queue.put_nowait((sql, params))
+            self._queue.put((sql, params), timeout=_ENQUEUE_TIMEOUT)
             return True
         except queue.Full:
             with self._stats_lock:
                 self._dropped += 1
+                self._backpressure += 1
             return False
+
+    def write_sync(self, sql: str, params: tuple = (), *, timeout: float = _WRITE_TIMEOUT) -> bool:
+        """Commit one critical row before returning.
+
+        This method is intentionally blocking and must be called from a worker
+        thread in async request paths. It preserves the same serialized SQLite
+        connection while giving accounting callers a real commit acknowledgement.
+        """
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        acquired = False
+        try:
+            remaining = max(0.001, deadline - time.monotonic())
+            acquired = self._lock.acquire(timeout=remaining)
+            if not acquired:
+                with self._stats_lock:
+                    self._flush_timeouts += 1
+                    self._last_error = "critical write lock timeout"
+                return False
+            if self._closed:
+                with self._stats_lock:
+                    self._dropped += 1
+                    self._last_error = "critical write after close"
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(sql, params)
+            self._conn.commit()
+            with self._stats_lock:
+                self._written += 1
+            return True
+        except Exception as exc:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            with self._stats_lock:
+                self._failed += 1
+                self._last_error = str(exc)[:500]
+            return False
+        finally:
+            if acquired:
+                self._lock.release()
 
     def flush(self, timeout: float = 5.0) -> bool:
         """阻塞直到当前已入队的写操作全部落库（读路径一致性保证）。"""
@@ -135,6 +193,7 @@ class BatchWriter:
         except queue.Full:
             with self._stats_lock:
                 self._flush_timeouts += 1
+                self._backpressure += 1
             return False
         if not evt.wait(timeout):
             with self._stats_lock:

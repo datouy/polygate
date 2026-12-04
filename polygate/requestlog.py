@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS requests (
     provider TEXT,
     key_label TEXT,
     client TEXT NOT NULL DEFAULT '',
+    quota_key TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     status_code INTEGER,
     latency_ms REAL DEFAULT 0,
@@ -172,20 +173,26 @@ class RequestLog:
                 self._conn.execute("ALTER TABLE requests ADD COLUMN logical_id TEXT NOT NULL DEFAULT ''")
             if "client" not in cols:
                 self._conn.execute("ALTER TABLE requests ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+            if "quota_key" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE requests ADD COLUMN quota_key TEXT NOT NULL DEFAULT ''"
+                )
             if "delivery_state" not in cols:
                 self._conn.execute(
                     "ALTER TABLE requests ADD COLUMN delivery_state TEXT NOT NULL "
                     "DEFAULT 'legacy_unknown'"
                 )
-            try:
-                # Older databases predate client/logical_id.  Create these
-                # indexes only after migrations have added their columns;
-                # executing them in _SCHEMA would fail before _migrate runs.
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_logical_id ON requests(logical_id)")
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_client_ts ON requests(client, ts)")
-                self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_client_logical ON requests(client, logical_id)")
-            except Exception:
-                pass
+            # Older databases predate client/logical_id. Create these indexes
+            # only after migrations have added their columns; executing them
+            # in _SCHEMA would fail before _migrate runs.
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_logical_id ON requests(logical_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_client_ts ON requests(client, ts)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_client_logical ON requests(client, logical_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_quota_ts ON requests(quota_key, ts)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_quota_logical ON requests(quota_key, logical_id)")
+            # Older rows only had a display name. Preserve their historical
+            # quota behavior while new managed keys use a stable ID.
+            self._conn.execute("UPDATE requests SET quota_key=client WHERE quota_key=''")
             self._conn.commit()
 
     def log(
@@ -204,29 +211,71 @@ class RequestLog:
         error: str | None = None,
         upstream_model: str | None = None,
         client: str = "",
+        quota_key: str = "",
         logical_id: str = "",
         delivery_state: str = "",
         ts: float | None = None,
-    ) -> None:
+    ) -> bool:
         req_json, req_truncated = _encode_request(request)
         resp_json, truncated = _encode_response(response)
         truncated = truncated or req_truncated
         sql = (
-            "INSERT INTO requests(req_id,logical_id,ts,endpoint,model,provider,key_label,client,status,"
+            "INSERT INTO requests(req_id,logical_id,ts,endpoint,model,provider,key_label,client,quota_key,status,"
             "status_code,latency_ms,request_json,response_json,error,upstream_model,truncated,"
-            "delivery_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            "delivery_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         )
         params = (
-            req_id, logical_id, float(ts if ts is not None else time.time()), endpoint, model, provider, key_label, client, status,
+            req_id, logical_id, float(ts if ts is not None else time.time()), endpoint, model, provider, key_label, client,
+            quota_key or client, status,
             status_code, latency_ms, req_json, resp_json, error, upstream_model,
             int(truncated), delivery_state or "legacy_unknown",
         )
         if self._writer is not None:
-            self._writer.enqueue(sql, params)
-            return
+            return self._writer.write_sync(sql, params)
         with self._lock:
-            self._conn.execute(sql, params)
-            self._conn.commit()
+            try:
+                self._conn.execute(sql, params)
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                return False
+
+    def update_terminal(
+        self,
+        req_id: str,
+        *,
+        status: str,
+        delivery_state: str,
+        error: str | None = None,
+        response=None,
+        latency_ms: float | None = None,
+    ) -> bool:
+        """Correct a terminal outcome discovered after the initial log insert."""
+        resp_json, _ = _encode_response(response)
+        fields = ["status=?", "delivery_state=?"]
+        params: list = [status, delivery_state]
+        if error is not None:
+            fields.append("error=?")
+            params.append(error)
+        if response is not None:
+            fields.append("response_json=?")
+            params.append(resp_json)
+        if latency_ms is not None:
+            fields.append("latency_ms=?")
+            params.append(float(latency_ms))
+        params.append(str(req_id))
+        sql = "UPDATE requests SET " + ",".join(fields) + " WHERE req_id=?"
+        if self._writer is not None:
+            return self._writer.write_sync(sql, tuple(params))
+        with self._lock:
+            try:
+                self._conn.execute(sql, tuple(params))
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                return False
 
     def list(
         self,
@@ -455,11 +504,20 @@ class RequestLog:
         result["truncated"] = any(item.get("truncated") for item in attempts)
         return result
 
-    def count_requests(self, client: str | None = None, since: float | None = None) -> int:
+    def count_requests(
+        self,
+        client: str | None = None,
+        since: float | None = None,
+        *,
+        quota_key: str | None = None,
+    ) -> int:
         """统计逻辑请求数（按 logical_id 去重，重试共享同一 logical_id 只算 1 次）。"""
         where = ["logical_id != ''"]
         params: list = []
-        if client:
+        if quota_key:
+            where.append("quota_key = ?")
+            params.append(quota_key)
+        elif client:
             where.append("client = ?")
             params.append(client)
         if since is not None:

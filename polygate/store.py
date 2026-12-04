@@ -56,18 +56,22 @@ class UsageStore:
         latency_ms: float = 0.0,
         *,
         ts: float | None = None,
-    ) -> None:
+    ) -> bool:
         sql = (
             "INSERT INTO calls(ts,model,provider,status,prompt_tokens,completion_tokens,latency_ms) "
             "VALUES(?,?,?,?,?,?,?)"
         )
         params = (float(ts if ts is not None else time.time()), model, provider, status, int(prompt), int(completion), float(latency_ms))
         if self._writer is not None:
-            self._writer.enqueue(sql, params)
-            return
+            return self._writer.write_sync(sql, params)
         with self._lock:
-            self._conn.execute(sql, params)
-            self._conn.commit()
+            try:
+                self._conn.execute(sql, params)
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                return False
 
     def total_calls(self) -> int:
         sql = "SELECT COUNT(*) FROM calls"

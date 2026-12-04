@@ -93,29 +93,37 @@ def pricing_for_model(pricing: dict, model: str) -> dict:
 
 def has_positive_pricing(pricing: dict, model: str) -> bool:
     price = pricing_for_model(pricing, model)
-    try:
-        return float(price.get("input", 0) or 0) > 0 or float(
-            price.get("output", 0) or 0
-        ) > 0
-    except (TypeError, ValueError):
-        return False
+    for field in (
+        "input",
+        "output",
+        "cached_input",
+        "per_request",
+        "per_image",
+        "per_second",
+        "per_character",
+        "per_document",
+    ):
+        try:
+            if float(price.get(field, 0) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
-def estimate_cost_upper_bound(
+def estimate_tokens_upper_bound(
     payload: dict,
-    pricing: dict,
-    model: str,
     *,
     default_max_output_tokens: int = 4096,
     bytes_per_token: float = 2.0,
     completion_is_relevant: bool = True,
-) -> float:
-    """按请求 JSON 体积与输出上限估算成本，用于预算预占。"""
-    price = pricing_for_model(pricing, model)
-    input_price = float(price.get("input", 0) or 0) / 1_000_000
-    output_price = float(price.get("output", 0) or 0) / 1_000_000
-    if input_price <= 0 and output_price <= 0:
-        return 0.0
+) -> int:
+    """Estimate tokens for a per-client TPM reservation.
+
+    This deliberately debits a conservative upper bound before the upstream
+    call.  It protects a tenant even when a provider omits usage or a stream
+    never reaches its terminal event.
+    """
     try:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     except Exception:
@@ -130,7 +138,71 @@ def estimate_cost_upper_bound(
         except (TypeError, ValueError):
             completion_tokens = int(default_max_output_tokens)
         completion_tokens = max(0, completion_tokens)
-    return prompt_tokens * input_price + completion_tokens * output_price
+    return prompt_tokens + completion_tokens
+
+
+def _text_character_count(value) -> int:
+    """Count user-visible text for per-character pricing."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(_text_character_count(item) for item in value)
+    if isinstance(value, dict):
+        return sum(
+            _text_character_count(item)
+            for key, item in value.items()
+            if key in {"content", "text", "input", "instructions", "prompt"}
+        )
+    return 0
+
+
+def estimate_cost_upper_bound(
+    payload: dict,
+    pricing: dict,
+    model: str,
+    *,
+    default_max_output_tokens: int = 4096,
+    bytes_per_token: float = 2.0,
+    completion_is_relevant: bool = True,
+    route_pricing: dict | None = None,
+) -> float:
+    """按请求 JSON 体积与输出上限估算成本，用于预算预占。"""
+    price = pricing_for_model(pricing, model)
+    if isinstance(route_pricing, dict):
+        price = {**price, **route_pricing}
+    input_price = float(price.get("input", 0) or 0) / 1_000_000
+    output_price = float(price.get("output", 0) or 0) / 1_000_000
+    estimated_tokens = estimate_tokens_upper_bound(
+        payload,
+        default_max_output_tokens=default_max_output_tokens,
+        bytes_per_token=bytes_per_token,
+        completion_is_relevant=completion_is_relevant,
+    )
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    divisor = max(0.25, float(bytes_per_token or 2.0))
+    prompt_tokens = max(1, math.ceil(len(raw.encode("utf-8")) / divisor))
+    completion_tokens = max(0, estimated_tokens - prompt_tokens)
+    total = prompt_tokens * input_price + completion_tokens * output_price
+    total += 1.0 * float(price.get("per_request", 0) or 0)
+    try:
+        image_count = int(payload.get("n") or 1)
+    except (TypeError, ValueError):
+        image_count = 1
+    total += max(0, image_count) * float(price.get("per_image", 0) or 0)
+    input_characters = max(
+        _text_character_count(payload.get(field))
+        for field in ("input", "prompt", "instructions", "messages")
+    )
+    total += input_characters * float(price.get("per_character", 0) or 0)
+    documents = payload.get("documents")
+    document_count = len(documents) if isinstance(documents, list) else 0
+    total += document_count * float(price.get("per_document", 0) or 0)
+    try:
+        duration = float(payload.get("duration_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    total += max(0.0, duration) * float(price.get("per_second", 0) or 0)
+    return total
 
 
 class BudgetLedger:
@@ -142,7 +214,9 @@ class BudgetLedger:
         self._conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Budget leases gate spending.  Commit acknowledgements must survive a
+        # process or host failure, matching the primary accounting database.
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.executescript(_SCHEMA)
         self._migrate()
         ensure_schema_version(
