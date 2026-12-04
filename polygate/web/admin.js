@@ -411,7 +411,7 @@
       if (budget?.limit && budget.used / budget.limit >= 0.8) {
         items.push({
           kind: budget.used >= budget.limit ? "error" : "warn",
-          title: name,
+          title: client.name || name,
           detail: "预算接近上限",
           href: "#usage",
         });
@@ -727,8 +727,11 @@
   }
 
   function routeEditorRow(route = {}) {
+    const pricing = route.pricing && Object.keys(route.pricing).length
+      ? encodeURIComponent(JSON.stringify(route.pricing))
+      : "";
     return `
-      <div class="route-editor-row">
+      <div class="route-editor-row" data-route-pricing="${escapeHtml(pricing)}">
         <select class="route-provider" aria-label="Provider">${providerOptions(route.provider)}</select>
         <input class="route-model" aria-label="上游模型" value="${escapeHtml(route.model || "")}" placeholder="模型" spellcheck="false">
         <input class="route-weight" aria-label="权重" type="number" min="0.01" step="0.01" value="${escapeHtml(route.weight ?? 1)}">
@@ -765,12 +768,21 @@
   }
 
   function modelConfigPayload() {
-    const providers = $$("#model-routes .route-editor-row").map((row) => ({
-      provider: row.querySelector(".route-provider").value,
-      model: row.querySelector(".route-model").value.trim(),
-      weight: Number(row.querySelector(".route-weight").value || 1),
-      capabilities: splitModels(row.querySelector(".route-capabilities").value),
-    })).filter((route) => route.provider && route.model);
+    const providers = $$("#model-routes .route-editor-row").map((row) => {
+      let pricing = {};
+      try {
+        pricing = row.dataset.routePricing ? JSON.parse(decodeURIComponent(row.dataset.routePricing)) : {};
+      } catch {
+        pricing = {};
+      }
+      return {
+        provider: row.querySelector(".route-provider").value,
+        model: row.querySelector(".route-model").value.trim(),
+        weight: Number(row.querySelector(".route-weight").value || 1),
+        capabilities: splitModels(row.querySelector(".route-capabilities").value),
+        ...(Object.keys(pricing).length ? { pricing } : {}),
+      };
+    }).filter((route) => route.provider && route.model);
     return {
       revision: state.config?.revision || null,
       models: [{
@@ -887,7 +899,7 @@
       const used = client.usage || {};
       return `
         <tr>
-          <td><strong>${escapeHtml(name)}</strong></td>
+          <td><strong>${escapeHtml(client.name || name)}</strong></td>
           <td>${escapeHtml((client.models || []).join(", ") || "全部")}</td>
           <td>${client.rpm ? `${escapeHtml(client.rpm)} / 分` : '<span class="muted">—</span>'}</td>
           <td>${quotaValue(client.daily_calls, used.daily_calls)}</td>
@@ -1500,6 +1512,9 @@
   function clientKeyLimits(key) {
     const items = [];
     if (Number(key.rpm || 0) > 0) items.push(`${key.rpm} RPM`);
+    if (Number(key.tpm || 0) > 0) items.push(`${formatInteger(key.tpm)} TPM`);
+    if (Number(key.max_concurrency || 0) > 0) items.push(`并发 ${formatInteger(key.max_concurrency)}`);
+    if (Number(key.max_response_bytes || 0) > 0) items.push(`响应 ${formatInteger(key.max_response_bytes)} B`);
     if (Number(key.daily_calls || 0) > 0) items.push(`日 ${formatInteger(key.daily_calls)}`);
     if (Number(key.monthly_calls || 0) > 0) items.push(`月 ${formatInteger(key.monthly_calls)}`);
     if (Number(key.monthly_budget || 0) > 0) items.push(`预算 ${formatCost(key.monthly_budget)}`);
@@ -1540,6 +1555,9 @@
     $("#client-key-department").value = key?.department || "";
     $("#client-key-models").value = (key?.models || []).join(", ");
     $("#client-key-rpm").value = key?.rpm || 0;
+    $("#client-key-tpm").value = key?.tpm || 0;
+    $("#client-key-concurrency").value = key?.max_concurrency || 0;
+    $("#client-key-response-bytes").value = key?.max_response_bytes || 0;
     $("#client-key-daily").value = key?.daily_calls || 0;
     $("#client-key-monthly").value = key?.monthly_calls || 0;
     $("#client-key-budget").value = key?.monthly_budget || 0;
@@ -1560,6 +1578,9 @@
       department: $("#client-key-department").value.trim(),
       models: splitModels($("#client-key-models").value),
       rpm: Number($("#client-key-rpm").value || 0),
+      tpm: Number($("#client-key-tpm").value || 0),
+      max_concurrency: Number($("#client-key-concurrency").value || 0),
+      max_response_bytes: Number($("#client-key-response-bytes").value || 0),
       daily_calls: Number($("#client-key-daily").value || 0),
       monthly_calls: Number($("#client-key-monthly").value || 0),
       monthly_budget: Number($("#client-key-budget").value || 0),

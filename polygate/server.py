@@ -43,7 +43,7 @@ from .clients import QuotaChecker
 from .compat import CompatibilityStore
 from .config import load_config
 from .configstore import ConfigStore, merge_config
-from .cost import CostTracker, compute_cost, pricing_revision
+from .cost import CostTracker, compute_cost, pricing_revision, worst_case_pricing
 from .db import BatchWriter, sqlite_storage_snapshot
 from .demo import DemoUpstream, demo_config, demo_status, seed_demo_history
 from .errors import (
@@ -117,12 +117,82 @@ class RequestTooLarge(Exception):
     pass
 
 
+class UpstreamResponseTooLarge(Exception):
+    pass
+
+
+class _DisconnectAwareStreamingResponse(StreamingResponse):
+    """Stream SSE while owning the single ASGI receive/disconnect listener."""
+
+    def __init__(self, *args, disconnect_event: asyncio.Event, outcome_holder: dict, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.disconnect_event = disconnect_event
+        self.outcome_holder = outcome_holder
+
+    @staticmethod
+    async def _wait_for_disconnect(receive) -> None:
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await super().__call__(scope, receive, send)
+            return
+        stream_task = asyncio.create_task(self.stream_response(send))
+        disconnect_task = asyncio.create_task(self._wait_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait(
+                {stream_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stream_task in done:
+                try:
+                    await stream_task
+                except OSError:
+                    self.disconnect_event.set()
+                    callback = self.outcome_holder.get("disconnect_finalizer")
+                    if callable(callback):
+                        await callback()
+                    if hasattr(self.body_iterator, "aclose"):
+                        await self.body_iterator.aclose()
+                    raise
+            else:
+                self.disconnect_event.set()
+                callback = self.outcome_holder.get("disconnect_finalizer")
+                if callable(callback):
+                    await callback()
+                stream_task.cancel()
+                try:
+                    await stream_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            for task in (stream_task, disconnect_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stream_task, disconnect_task, return_exceptions=True)
+        if self.background is not None and not self.disconnect_event.is_set():
+            await self.background()
+
+
 async def _bounded_error_bytes(resp: httpx.Response) -> bytes:
     out = bytearray()
     async for chunk in resp.aiter_bytes():
         out.extend(chunk[: MAX_ERROR_BYTES - len(out)])
         if len(out) >= MAX_ERROR_BYTES:
             break
+    return bytes(out)
+
+
+async def _read_limited_response(resp: httpx.Response, limit: int) -> bytes:
+    """Read through the transport without buffering beyond a configured cap."""
+    out = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if limit > 0 and len(out) + len(chunk) > limit:
+            raise UpstreamResponseTooLarge
+        out.extend(chunk)
     return bytes(out)
 
 
@@ -198,6 +268,16 @@ def _merge_config_patch(overrides: dict, payload: ConfigPatch) -> tuple[dict, li
         if values:
             result.setdefault("budget", {}).update(values)
             changed.append("budget")
+    if payload.routing is not None:
+        values = payload.routing.model_dump(exclude_unset=True, exclude_none=True)
+        if values:
+            result.setdefault("routing", {}).update(values)
+            changed.append("routing")
+    if payload.privacy is not None:
+        values = payload.privacy.model_dump(exclude_unset=True, exclude_none=True)
+        if values:
+            result.setdefault("privacy", {}).update(values)
+            changed.append("privacy")
     if payload.models:
         models = result.setdefault("models", [])
         by_name = {item.get("name"): item for item in models if isinstance(item, dict) and item.get("name")}
@@ -208,6 +288,20 @@ def _merge_config_patch(overrides: dict, payload: ConfigPatch) -> tuple[dict, li
                 existing = {"name": model.name}
                 models.append(existing)
                 by_name[model.name] = existing
+            incoming_routes = values.get("providers")
+            old_routes = existing.get("providers")
+            if isinstance(incoming_routes, list) and isinstance(old_routes, list):
+                priced_routes = {
+                    (route.get("provider"), route.get("model")): route.get("pricing")
+                    for route in old_routes
+                    if isinstance(route, dict) and route.get("pricing") is not None
+                }
+                for route in incoming_routes:
+                    if not isinstance(route, dict) or "pricing" in route:
+                        continue
+                    pricing = priced_routes.get((route.get("provider"), route.get("model")))
+                    if pricing is not None:
+                        route["pricing"] = copy.deepcopy(pricing)
             existing.update(values)
             changed.append(f"model:{model.name}")
     return result, changed
@@ -248,6 +342,10 @@ def _config_diff(before: dict, after: dict) -> list[dict]:
             changes.append({"kind": "model", "title": name, "detail": "路由"})
     if before.get("budget") != after.get("budget"):
         changes.append({"kind": "budget", "title": "预算", "detail": "更新"})
+    if before.get("routing") != after.get("routing"):
+        changes.append({"kind": "routing", "title": "能力路由", "detail": "更新"})
+    if before.get("privacy") != after.get("privacy"):
+        changes.append({"kind": "privacy", "title": "隐私策略", "detail": "更新"})
     return changes
 
 
@@ -311,7 +409,12 @@ def _response_payload(response: Response, include_response: bool) -> tuple[Any, 
 def _usage_from_payload(data: Any) -> tuple[int, int]:
     if not isinstance(data, dict):
         return 0, 0
-    usage = data.get("usage") or {}
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        response = data.get("response")
+        usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        usage = {}
     try:
         prompt = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
         completion = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
@@ -321,6 +424,78 @@ def _usage_from_payload(data: Any) -> tuple[int, int]:
     if prompt <= 0 and total > 0:
         prompt = max(0, total - completion)
     return prompt, completion
+
+
+def _cached_tokens_from_payload(data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    candidates: list[dict] = []
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        candidates.append(usage)
+    response = data.get("response")
+    response_usage = response.get("usage") if isinstance(response, dict) else None
+    if isinstance(response_usage, dict):
+        candidates.append(response_usage)
+    # Some compatible providers place the details object at the response root.
+    candidates.append(data)
+    for container in candidates:
+        details = (
+            container.get("prompt_tokens_details")
+            or container.get("input_tokens_details")
+            or {}
+        )
+        if not isinstance(details, dict):
+            continue
+        value = details.get("cached_tokens")
+        if value is None:
+            value = container.get("cached_tokens", 0)
+        try:
+            cached = max(0, int(value or 0))
+        except (TypeError, ValueError):
+            continue
+        if cached:
+            return cached
+    return 0
+
+
+def _billing_units(endpoint: str, request: Any, response: Any = None) -> dict:
+    """Derive billable non-token units from a request and its response."""
+    units: dict[str, float] = {"requests": 1.0}
+    body = request if isinstance(request, dict) else {}
+    data = response if isinstance(response, dict) else {}
+    if endpoint == "/v1/images/generations":
+        try:
+            count = int(body.get("n") or 1)
+        except (TypeError, ValueError):
+            count = 1
+        rendered = data.get("data")
+        if isinstance(rendered, list):
+            count = len(rendered)
+        units["images"] = max(0, count)
+    if endpoint == "/v1/audio/speech":
+        value = body.get("input")
+        if isinstance(value, str):
+            units["characters"] = len(value)
+    if endpoint in {"/v1/audio/transcriptions", "/v1/audio/translations"}:
+        value = data.get("text")
+        if isinstance(value, str):
+            units["characters"] = len(value)
+    if endpoint == "/v1/rerank":
+        documents = body.get("documents")
+        if isinstance(documents, list):
+            units["documents"] = len(documents)
+    usage = data.get("usage") if isinstance(data, dict) else None
+    duration = data.get("duration_seconds", data.get("duration"))
+    if duration is None and isinstance(usage, dict):
+        duration = usage.get("duration_seconds", usage.get("duration"))
+    try:
+        seconds = max(0.0, float(duration or 0))
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds:
+        units["seconds"] = seconds
+    return units
 
 
 def _normalize_requirements(values) -> set[str]:
@@ -457,7 +632,69 @@ def _extract_stream_usage(line: bytes, usage: dict) -> dict:
             usage["completion_tokens"] = completion
         if total or prompt or completion:
             usage["total_tokens"] = total or prompt + completion
+        cached = _cached_tokens_from_payload(obj)
+        if cached:
+            usage["cached_tokens"] = cached
     return usage
+
+
+def _pop_sse_event(buffer: bytearray) -> bytes | None:
+    """Return one complete SSE event while preserving its original bytes."""
+    candidates = [(idx, len(marker)) for marker in (b"\n\n", b"\r\n\r\n") if (idx := buffer.find(marker)) >= 0]
+    if not candidates:
+        return None
+    index, marker_len = min(candidates, key=lambda item: item[0])
+    end = index + marker_len
+    event = bytes(buffer[:end])
+    del buffer[:end]
+    return event
+
+
+def _sse_event_payload(event: bytes) -> tuple[str, bytes]:
+    normalized = event.replace(b"\r\n", b"\n")
+    event_name = ""
+    data_lines: list[bytes] = []
+    for line in normalized.split(b"\n"):
+        if line.startswith(b"event:"):
+            event_name = line[6:].strip().decode("utf-8", "replace")
+        elif line.startswith(b"data:"):
+            data_lines.append(line[5:].lstrip())
+    return event_name, b"\n".join(data_lines).strip()
+
+
+def _stream_terminal_state(event: bytes, endpoint: str) -> str | None:
+    """Detect an explicit SSE terminal for Chat or Responses protocols."""
+    event_name, data = _sse_event_payload(event)
+    if data == b"[DONE]":
+        return "done"
+    obj: dict | None = None
+    if data:
+        try:
+            parsed = json.loads(data)
+            obj = parsed if isinstance(parsed, dict) else None
+        except Exception:
+            obj = None
+    kind = str((obj or {}).get("type") or event_name or "")
+    if endpoint.endswith("/responses"):
+        if kind == "response.completed":
+            return "done"
+        if kind == "response.failed":
+            return "upstream_error"
+        if kind == "response.incomplete":
+            return "incomplete"
+    if kind in {"response.completed"}:
+        return "done"
+    if kind in {"response.failed"}:
+        return "upstream_error"
+    return None
+
+
+def _stream_gateway_error_event(message: str, *, code: str, error_type: str = "upstream_stream_error") -> bytes:
+    payload = json.dumps(
+        {"error": {"message": message, "type": error_type, "code": code}},
+        ensure_ascii=False,
+    )
+    return f"data: {payload}\n\n".encode()
 
 
 def create_app(config: str | dict | None = None, *, demo: bool | None = None) -> FastAPI:
@@ -652,15 +889,15 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             # 结算失败不能把已经成功的上游响应改写成客户端错误。
             metrics.inc("polygate_budget_settle_errors_total", {})
 
-    def _release_budget_ticket(budget_ticket) -> None:
+    async def _release_budget_ticket(budget_ticket) -> None:
         if quota is None or not budget_ticket:
             return
         try:
-            quota.release_budget(budget_ticket)
+            await asyncio.to_thread(quota.release_budget, budget_ticket)
         except Exception:
             metrics.inc("polygate_budget_release_errors_total", {})
 
-    def _settle_budget_usage(
+    async def _settle_budget_usage(
         budget_ticket,
         prompt: int,
         completion: int,
@@ -676,28 +913,46 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             source = "estimated"
         else:
             source = "actual"
-        _settle_budget_ticket(budget_ticket, actual_cost, source=source, req_id=req_id)
+        await asyncio.to_thread(
+            _settle_budget_ticket,
+            budget_ticket,
+            actual_cost,
+            source=source,
+            req_id=req_id,
+        )
         return actual_cost, source
 
-    def _new_request_ctx(endpoint: str, client_name: str, budget_ticket, snapshot) -> dict:
+    def _new_request_ctx(
+        endpoint: str,
+        client_name: str,
+        budget_ticket,
+        snapshot,
+        policy=None,
+    ) -> dict:
         logical_id = str((budget_ticket or {}).get("logical_id") or uuid.uuid4().hex)
+        accounting_key = policy.quota_key if policy is not None else client_name
         if budget_ticket is not None:
             budget_ticket["logical_id"] = logical_id
         return {
             "endpoint": endpoint,
             "client": client_name,
+            "accounting_key": accounting_key,
             "logical_id": logical_id,
             "budget_ticket": budget_ticket,
             "delivery_state": "not_sent",
             "deadline_monotonic": time.monotonic() + float(snapshot.total_timeout),
+            "total_timeout": float(snapshot.total_timeout),
             "pricing": snapshot.pricing,
+            "max_response_bytes": int(getattr(policy, "max_response_bytes", 0) or 0),
+            "retain_bodies": bool(snapshot.retain_bodies),
         }
 
-    def _bind_budget_attempt(budget_ticket, ctx: dict, provider: str) -> None:
+    async def _bind_budget_attempt(budget_ticket, ctx: dict, provider: str) -> None:
         if quota is None or not budget_ticket:
             return
         try:
-            quota.bind_budget_attempt(
+            await asyncio.to_thread(
+                quota.bind_budget_attempt,
                 budget_ticket,
                 req_id=str(ctx.get("req_id") or ""),
                 provider=provider,
@@ -706,7 +961,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             metrics.inc("polygate_budget_bind_errors_total", {})
 
     # ---------- 记录与日志 ----------
-    def _record_stats(
+    async def _record_stats(
         model,
         provider,
         status,
@@ -718,16 +973,43 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         budget_ticket=None,
         ctx=None,
         billable=False,
+        cached_prompt_tokens=0,
     ):
-        stats.record(model, provider, status, prompt, completion, latency_ms, client=client)
+        accounting_client = str((ctx or {}).get("accounting_key") or client or "")
+        stats.record(
+            model,
+            provider,
+            status,
+            prompt,
+            completion,
+            latency_ms,
+            client=accounting_client,
+        )
+        persisted = True
         if store is not None:
-            store.record(model, provider, status, prompt, completion, latency_ms)
+            persisted = await asyncio.to_thread(
+                store.record, model, provider, status, prompt, completion, latency_ms
+            ) and persisted
         request_cost = 0.0
         usage_reported = prompt > 0 or completion > 0
-        should_record = status == "ok" or usage_reported or bool(billable)
+        outcome_unknown = str((ctx or {}).get("delivery_state") or "") == "outcome_unknown"
+        # A 2xx response whose body cannot be recovered is not proof that the
+        # provider performed no work.  Record and settle at the reservation or
+        # known unit price instead of releasing the budget guard-rail.
+        should_record = status == "ok" or usage_reported or bool(billable) or outcome_unknown
         if cost is not None and key_label and should_record:
             request_pricing = (ctx or {}).get("pricing") or state.pricing
-            request_cost = compute_cost(prompt, completion, request_pricing, model)
+            route_pricing = (ctx or {}).get("route_pricing")
+            billing_units = (ctx or {}).get("billing_units") or {}
+            request_cost = compute_cost(
+                prompt,
+                completion,
+                request_pricing,
+                model,
+                route_pricing=route_pricing,
+                units=billing_units,
+                cached_prompt_tokens=cached_prompt_tokens,
+            )
             if usage_reported:
                 cost_source = "actual"
             elif budget_ticket:
@@ -745,7 +1027,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 or ""
             )
             lease_id = str((budget_ticket or {}).get("id") or "")
-            cost.add(
+            persisted = await asyncio.to_thread(
+                cost.add,
                 key_label,
                 model,
                 prompt,
@@ -756,12 +1039,15 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 logical_id=logical_id,
                 lease_id=lease_id,
                 cost_source=cost_source,
-                pricing_revision=pricing_revision(request_pricing, model),
-            )
-            if request_cost > 0 and quota is not None and client:
-                quota.settle_cost(client, request_cost)
-        if status == "ok" or usage_reported or bool(billable):
-            request_cost, _ = _settle_budget_usage(
+                pricing_revision=pricing_revision(request_pricing, model, route_pricing),
+                cached_prompt_tokens=cached_prompt_tokens,
+                billing_units=billing_units,
+                quota_key=accounting_client,
+            ) and persisted
+            if request_cost > 0 and quota is not None and accounting_client:
+                quota.settle_cost(accounting_client, request_cost)
+        if should_record:
+            request_cost, _ = await _settle_budget_usage(
                 budget_ticket,
                 prompt,
                 completion,
@@ -777,9 +1063,13 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             metrics.inc("polygate_tokens_total", {"model": model, "type": "completion"}, completion)
         if latency_ms:
             metrics.observe("polygate_request_duration_seconds", latency_ms / 1000.0, {"model": model})
-        return request_cost
+        if ctx is not None:
+            ctx["persistence_ok"] = bool(persisted)
+        if not persisted:
+            metrics.inc("polygate_persistence_failures_total", {"model": model, "provider": provider})
+        return request_cost, persisted
 
-    def _log_request(
+    async def _log_request(
         ctx,
         provider,
         model_name,
@@ -793,9 +1083,16 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         upstream_model=None,
     ):
         if reqlog is None:
-            return
+            return True
+        if not ctx.get("retain_bodies", True):
+            request = None
+            response = None
+            # Upstream errors can echo prompt or document content.  When body
+            # retention is disabled, persist only status and correlation data.
+            error = None
         try:
-            reqlog.log(
+            persisted = await asyncio.to_thread(
+                reqlog.log,
                 req_id=ctx["req_id"],
                 endpoint=ctx["endpoint"],
                 model=model_name,
@@ -809,11 +1106,16 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 error=error,
                 upstream_model=upstream_model,
                 client=ctx.get("client", ""),
+                quota_key=ctx.get("accounting_key", ""),
                 logical_id=ctx.get("logical_id", ""),
                 delivery_state=ctx.get("delivery_state", ""),
             )
+            if not persisted:
+                metrics.inc("polygate_persistence_failures_total", {"model": model_name, "provider": provider})
+            return bool(persisted)
         except Exception:
-            pass
+            metrics.inc("polygate_persistence_failures_total", {"model": model_name, "provider": provider})
+            return False
 
     # ---------- 健康检查 ----------
     async def _ping_provider(prov) -> bool:
@@ -848,8 +1150,11 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             results = await asyncio.gather(*(_ping_provider(p) for _, p in items), return_exceptions=True)
             for (name, _), ok in zip(items, results, strict=False):
                 circuit = state.circuits.get(name)
-                if circuit is not None:
-                    circuit.record_probe(ok is True)
+                # Reachability (including a 404/405 /models endpoint) is not
+                # proof that the business model has recovered.  Only a real
+                # half-open business request may close the provider circuit.
+                if circuit is not None and ok is not True:
+                    circuit.record_probe(False)
 
     # ---------- Provider 兼容性探测 ----------
     _COMPAT_PROBES = {"models", "chat", "stream_usage", "tools", "json"}
@@ -1098,6 +1403,10 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         client = httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=10.0),
             limits=httpx.Limits(max_connections=200, max_keepalive_connections=100),
+            # A gateway must route provider calls deterministically and must
+            # never leak provider credentials through a machine-wide proxy
+            # discovered from Windows/desktop environment settings.
+            trust_env=False,
         )
         if db_path:
             writer = BatchWriter(db_path)
@@ -1168,85 +1477,114 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     app.state.schema_upgrade = schema_upgrade
 
     # ---------- 全局中间件：请求 ID + 请求体大小限制 ----------
-    @app.middleware("http")
-    async def _request_context(request: Request, call_next):
-        """给每个请求分配 req_id（用于错误响应与请求日志对齐），并拦截超大请求体。
+    class _RequestContextMiddleware:
+        """Pure ASGI middleware so streaming disconnects propagate correctly.
 
-        请求体大小限制：默认 10MB（``POLYGATE_MAX_REQUEST_BYTES``）。
-        超过限制直接返回 413，避免单个超大 prompt 打爆内存或把日志库撑爆。
+        ``BaseHTTPMiddleware`` cannot reliably preserve downstream disconnect
+        cancellation for an in-progress SSE response.  Keeping this layer in
+        ASGI also avoids buffering response chunks through an extra queue.
         """
-        req_id = uuid.uuid4().hex
-        request.state.polygate_req_id = req_id
-        started = time.perf_counter()
 
-        body_limit = MAX_AUDIO_BYTES if request.url.path.startswith("/v1/audio/") else MAX_REQUEST_BYTES
-        received = 0
-        original_receive = request.receive
+        def __init__(self, asgi_app):
+            self.app = asgi_app
 
-        async def bounded_receive():
-            nonlocal received
-            message = await original_receive()
-            if message.get("type") == "http.request":
-                received += len(message.get("body", b""))
-                if received > body_limit:
-                    raise RequestTooLarge()
-            return message
+        async def __call__(self, scope, receive, send):
+            if scope.get("type") != "http":
+                await self.app(scope, receive, send)
+                return
 
-        request._receive = bounded_receive
+            req_id = uuid.uuid4().hex
+            scope.setdefault("state", {})["polygate_req_id"] = req_id
+            started = time.perf_counter()
+            method = str(scope.get("method") or "")
+            path = str(scope.get("path") or "")
+            body_limit = MAX_AUDIO_BYTES if path.startswith("/v1/audio/") else MAX_REQUEST_BYTES
+            received = 0
+            status_code = 500
+            response_started = False
+            request_headers = {
+                key.decode("latin-1").lower(): value.decode("latin-1")
+                for key, value in scope.get("headers") or []
+            }
+            client = scope.get("client") or ("", 0)
 
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                if int(content_length) > body_limit:
-                    return Response(
-                        content=json.dumps(
-                            _error_body(
-                                f"request body too large (limit {body_limit} bytes)",
-                                "invalid_request_error",
-                                "request_too_large",
-                            ),
-                            ensure_ascii=False,
-                        ),
-                        status_code=413,
-                        media_type="application/json",
-                        headers={"X-Request-ID": req_id},
-                    )
-            except ValueError:
-                pass
+            async def bounded_receive():
+                nonlocal received
+                message = await receive()
+                if message.get("type") == "http.request":
+                    received += len(message.get("body", b""))
+                    if received > body_limit:
+                        raise RequestTooLarge()
+                return message
 
-        status_code = 500
-        try:
-            response = await call_next(request)
-            status_code = response.status_code
-        except RequestTooLarge:
-            status_code = 413
-            return Response(
-                content=json.dumps(
+            async def send_with_headers(message):
+                nonlocal response_started, status_code
+                if message.get("type") == "http.response.start":
+                    response_started = True
+                    status_code = int(message.get("status", 500))
+                    headers = list(message.get("headers") or [])
+                    lower_names = {key.lower() for key, _ in headers}
+                    if b"x-request-id" not in lower_names:
+                        headers.append((b"x-request-id", req_id.encode("ascii")))
+                    if path.startswith("/admin/assets/") and b"cache-control" not in lower_names:
+                        headers.append((b"cache-control", b"no-cache"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            async def reject_too_large():
+                nonlocal status_code, response_started
+                status_code = 413
+                payload = json.dumps(
                     _error_body(
                         f"request body too large (limit {body_limit} bytes)",
                         "invalid_request_error",
                         "request_too_large",
                     ),
                     ensure_ascii=False,
-                ),
-                status_code=413,
-                media_type="application/json",
-                headers={"X-Request-ID": req_id},
-            )
-        finally:
-            access_log(
-                request_id=req_id,
-                method=request.method,
-                path=request.url.path,
-                status_code=status_code,
-                latency_ms=(time.perf_counter() - started) * 1000.0,
-                client_ip=request.client.host if request.client else "",
-                user_agent=request.headers.get("user-agent", ""),
-            )
-        response.headers.setdefault("X-Request-ID", req_id)
-        if request.url.path.startswith("/admin/assets/"):
-            response.headers["Cache-Control"] = "no-cache"
-        return response
+                ).encode("utf-8")
+                if not response_started:
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 413,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"content-length", str(len(payload)).encode("ascii")),
+                                (b"x-request-id", req_id.encode("ascii")),
+                            ],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+            try:
+                content_length = request_headers.get("content-length")
+                if content_length:
+                    try:
+                        too_large = int(content_length) > body_limit
+                    except ValueError:
+                        too_large = False
+                    if too_large:
+                        await reject_too_large()
+                        return
+                await self.app(scope, bounded_receive, send_with_headers)
+            except RequestTooLarge:
+                await reject_too_large()
+            finally:
+                client_lease = scope.get("state", {}).pop("polygate_client_concurrency", None)
+                if client_lease and quota is not None:
+                    policy, quota_key = client_lease
+                    quota.release_concurrency(policy, quota_key)
+                access_log(
+                    request_id=req_id,
+                    method=method,
+                    path=path,
+                    status_code=status_code,
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    client_ip=str(client[0] or ""),
+                    user_agent=request_headers.get("user-agent", ""),
+                )
+
+    app.add_middleware(_RequestContextMiddleware)
 
     # ---------- 全局异常处理：统一 OpenAI 兼容错误体 + X-Request-ID ----------
     @app.exception_handler(GatewayError)
@@ -1333,24 +1671,60 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         payload: dict | None = None,
         *,
         completion_is_relevant: bool = True,
+        request: Request | None = None,
     ) -> dict | None:
-        """执行虚拟 Key 的模型白名单 / RPM / 配额 / 预算检查；超限抛 GatewayError。"""
+        """Enforce model, RPM/TPM, concurrency, quota and budget policy."""
         snapshot = snapshot or state.current
         if policy is None or quota is None:
             return None
+        quota_key = policy.quota_key or client_name
         reason = quota.check_model(policy, model)
         if reason:
             _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
             raise GatewayError(403, reason, error_type="invalid_request_error")
         limiter = snapshot.limiter
         if isinstance(limiter, RateLimiter):
-            reason = quota.check_rpm(policy, client_name, limiter)
+            reason = quota.check_rpm(policy, quota_key, limiter)
         else:
-            reason = await asyncio.to_thread(quota.check_rpm, policy, client_name, limiter)
+            reason = await asyncio.to_thread(quota.check_rpm, policy, quota_key, limiter)
         if reason:
             _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
             raise GatewayError(429, reason, error_type="rate_limit_error")
-        reason = await asyncio.to_thread(quota.reserve, policy, client_name, limiter)
+        if policy.tpm and policy.tpm > 0:
+            if isinstance(limiter, RateLimiter):
+                reason = quota.check_tpm(
+                    policy,
+                    quota_key,
+                    payload,
+                    snapshot.budget,
+                    completion_is_relevant=completion_is_relevant,
+                    limiter=limiter,
+                )
+            else:
+                reason = await asyncio.to_thread(
+                    quota.check_tpm,
+                    policy,
+                    quota_key,
+                    payload,
+                    snapshot.budget,
+                    completion_is_relevant=completion_is_relevant,
+                    limiter=limiter,
+                )
+            if reason:
+                _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
+                raise GatewayError(429, reason, error_type="rate_limit_error")
+        if not quota.acquire_concurrency(policy, quota_key):
+            reason = f"client concurrency limit exceeded ({policy.max_concurrency})"
+            _alert("quota_exceeded", f"客户端 {client_name}: {reason}")
+            raise GatewayError(429, reason, error_type="rate_limit_error")
+        if request is not None and policy.max_concurrency > 0:
+            # The pure-ASGI middleware releases this only after a normal or
+            # streaming response has fully left the application.
+            request.scope.setdefault("state", {})["polygate_client_concurrency"] = (
+                policy,
+                quota_key,
+            )
+        reason = await asyncio.to_thread(quota.reserve, policy, quota_key, limiter)
         limiter_health = (
             limiter.health_snapshot()
             if hasattr(limiter, "health_snapshot")
@@ -1371,13 +1745,21 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             )
         try:
             logical_id = uuid.uuid4().hex
+            route_prices = [
+                route.pricing for route in snapshot.router.routes_for(model)
+            ]
+            reserve_pricing = worst_case_pricing(
+                snapshot.pricing,
+                model,
+                route_prices,
+            )
             reason, ticket, _ = await asyncio.to_thread(
                 quota.reserve_budget,
                 policy,
-                client_name,
+                quota_key,
                 model,
                 payload or {},
-                snapshot.pricing,
+                reserve_pricing,
                 snapshot.budget,
                 completion_is_relevant=completion_is_relevant,
                 logical_id=logical_id,
@@ -1428,6 +1810,27 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         request.state.admin_identity = identity
         return identity
 
+    def _may_view_request_bodies(identity: AdminIdentity) -> bool:
+        return identity.allows(state.current.body_view_role)
+
+    def _redact_request_bodies(entry: dict) -> dict:
+        redacted = dict(entry)
+        if "request" in redacted:
+            redacted["request"] = None
+        if "response" in redacted:
+            redacted["response"] = None
+        if "error" in redacted:
+            redacted["error"] = None
+            redacted["error_redacted"] = True
+        if isinstance(redacted.get("attempts"), list):
+            redacted["attempts"] = [
+                _redact_request_bodies(item) if isinstance(item, dict) else item
+                for item in redacted["attempts"]
+            ]
+        redacted["body_redacted"] = True
+        redacted["body_view_role"] = state.current.body_view_role
+        return redacted
+
     def _audit(
         request: Request,
         action: str,
@@ -1457,20 +1860,29 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     ) -> JSONResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
+        ctx["route_pricing"] = dict(cand.route_pricing)
         ctx["delivery_state"] = "not_sent"
-        _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
+        await _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
         start = time.time()
         headers = cand.provider.headers(cand.api_key)
         key_label = mask_key(cand.api_key)
         client_name = ctx.get("client", "")
         budget_ticket = ctx.get("budget_ticket")
         request_for_log = log_request if log_request is not None else payload
+        ctx["billing_units"] = _billing_units(ctx.get("endpoint", ""), request_for_log)
         try:
-            resp = await client.post(url, json=payload, headers=headers, timeout=_timeout_for(cand.provider))
+            upstream_request = client.build_request(
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                timeout=_timeout_for(cand.provider),
+            )
+            resp = await client.send(upstream_request, stream=True)
             ctx["delivery_state"] = "response_started"
         except httpx.HTTPError as exc:
             ctx["delivery_state"] = _delivery_state_for_error(exc)
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1479,7 +1891,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1500,7 +1912,10 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         latency = (time.time() - start) * 1000
         if resp.status_code >= 400:
-            _record_stats(
+            raw = await _bounded_error_bytes(resp)
+            await resp.aclose()
+            error_text = raw[:500].decode("utf-8", "replace")
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1510,7 +1925,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1520,24 +1935,143 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 latency,
                 request_for_log,
                 None,
-                resp.text[:500],
+                error_text,
                 upstream_model=cand.upstream_model,
             )
             # 保留上游原始 body 与响应头：4xx 才能原样回传给客户端，
             # Retry-After / ratelimit-* 也才能透传出去。
             raise UpstreamError(
                 resp.status_code,
-                resp.text[:500],
-                body=resp.content,
+                error_text,
+                body=raw,
                 headers=_upstream_headers(resp),
                 delivery_state=ctx["delivery_state"],
             )
 
+        limit = int(ctx.get("max_response_bytes") or 0)
+        declared_length = resp.headers.get("content-length")
+        if limit > 0 and declared_length:
+            try:
+                declared = int(declared_length)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > limit:
+                await resp.aclose()
+                ctx["delivery_state"] = "outcome_unknown"
+                msg = f"upstream response exceeds client limit ({declared}/{limit} bytes)"
+                await _record_stats(
+                    model_name,
+                    cand.provider_name,
+                    "error",
+                    latency_ms=(time.time() - start) * 1000,
+                    key_label=key_label,
+                    client=client_name,
+                    budget_ticket=budget_ticket,
+                    ctx=ctx,
+                )
+                await _log_request(
+                    ctx,
+                    cand.provider_name,
+                    model_name,
+                    key_label,
+                    "error",
+                    502,
+                    (time.time() - start) * 1000,
+                    request_for_log,
+                    None,
+                    msg,
+                    upstream_model=cand.upstream_model,
+                )
+                raise GatewayError(
+                    502,
+                    msg,
+                    error_type="api_error",
+                    code="upstream_response_too_large",
+                )
         try:
-            data = resp.json()
+            raw = await _read_limited_response(resp, limit)
+        except UpstreamResponseTooLarge:
+            await resp.aclose()
+            ctx["delivery_state"] = "outcome_unknown"
+            msg = f"upstream response exceeded the {limit}-byte client limit"
+            await _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=(time.time() - start) * 1000,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+                ctx=ctx,
+            )
+            await _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                502,
+                (time.time() - start) * 1000,
+                request_for_log,
+                None,
+                msg,
+                upstream_model=cand.upstream_model,
+            )
+            raise GatewayError(
+                502,
+                msg,
+                error_type="api_error",
+                code="upstream_response_too_large",
+            ) from None
+        except httpx.HTTPError as exc:
+            await resp.aclose()
+            ctx["delivery_state"] = "outcome_unknown"
+            msg = f"upstream response body read failed: {exc}"
+            await _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=(time.time() - start) * 1000,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+                ctx=ctx,
+            )
+            await _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                502,
+                (time.time() - start) * 1000,
+                request_for_log,
+                None,
+                msg,
+                upstream_model=cand.upstream_model,
+            )
+            raise GatewayError(
+                502,
+                "upstream outcome unknown; automatic retry was suppressed",
+                error_type="api_error",
+                code="upstream_outcome_unknown",
+            ) from exc
+        await resp.aclose()
+        latency = (time.time() - start) * 1000
+
+        try:
+            data = json.loads(raw)
         except Exception as exc:
-            msg = f"upstream returned non-JSON response with status {resp.status_code}: {resp.text[:200]}"
-            _record_stats(
+            # A 2xx means the provider accepted and executed the request.  An
+            # empty/truncated JSON body therefore does not prove that no work
+            # happened; retrying another route can duplicate completion or
+            # billing.  Keep the response-started state, but suppress retry.
+            ctx["delivery_state"] = "outcome_unknown"
+            msg = (
+                f"upstream returned non-JSON response with status {resp.status_code}: "
+                f"{raw[:200].decode('utf-8', 'replace')}"
+            )
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1547,7 +2081,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1567,7 +2101,10 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             ) from exc
 
         prompt, completion = _usage_from_payload(data)
-        _record_stats(
+        ctx["billing_units"] = _billing_units(
+            ctx.get("endpoint", ""), request_for_log, data
+        )
+        await _record_stats(
             model_name,
             cand.provider_name,
             "ok",
@@ -1578,8 +2115,9 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             client=client_name,
             budget_ticket=budget_ticket,
             ctx=ctx,
+            cached_prompt_tokens=_cached_tokens_from_payload(data),
         )
-        _log_request(
+        await _log_request(
             ctx,
             cand.provider_name,
             model_name,
@@ -1598,7 +2136,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         headers_out["X-Polygate-Provider"] = _header_text(cand.provider_name)
         headers_out["X-Polygate-Upstream-Model"] = _header_text(cand.upstream_model)
         # 直接透传上游原始字节，避免「解析成 dict 再重新序列化」的双重开销
-        return Response(content=resp.content, media_type="application/json", headers=headers_out)
+        return Response(content=raw, media_type="application/json", headers=headers_out)
 
     async def _stream(
         cand: Candidate,
@@ -1611,14 +2149,16 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     ) -> StreamingResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
+        ctx["route_pricing"] = dict(cand.route_pricing)
         ctx["delivery_state"] = "not_sent"
-        _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
+        await _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
         start = time.time()
         headers = cand.provider.headers(cand.api_key)
         key_label = mask_key(cand.api_key)
         client_name = ctx.get("client", "")
         budget_ticket = ctx.get("budget_ticket")
         request_for_log = log_request if log_request is not None else payload
+        ctx["billing_units"] = _billing_units(ctx.get("endpoint", ""), request_for_log)
 
         async def _send(payload_to_send: dict):
             req = client.build_request(
@@ -1635,7 +2175,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             ctx["delivery_state"] = "response_started"
         except httpx.HTTPError as exc:
             ctx["delivery_state"] = _delivery_state_for_error(exc)
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1644,7 +2184,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1673,7 +2213,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 ctx["delivery_state"] = "response_started"
             except httpx.HTTPError as exc:
                 ctx["delivery_state"] = _delivery_state_for_error(exc)
-                _record_stats(
+                await _record_stats(
                     model_name,
                     cand.provider_name,
                     "error",
@@ -1682,7 +2222,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                     budget_ticket=budget_ticket,
                     ctx=ctx,
                 )
-                _log_request(
+                await _log_request(
                     ctx,
                     cand.provider_name,
                     model_name,
@@ -1705,7 +2245,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             raw = await _bounded_error_bytes(resp)
             await resp.aclose()
             latency = (time.time() - start) * 1000
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1715,7 +2255,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1737,16 +2277,100 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             )
 
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        stream_error = None
-        terminal_state = "incomplete"
-        buffer = b""
-        parse_error = None
+        buffer = bytearray()
+        outcome_holder: dict[str, object] = {}
+        disconnect_event = asyncio.Event()
+        outcome_holder["disconnect_event"] = disconnect_event
         stream_deadline = float(
             ctx.get("deadline_monotonic") or time.monotonic() + state.total_timeout
         )
 
+        async def _finalize_disconnect() -> None:
+            """Persist a client disconnect even if ASGI only reports it on send."""
+            if outcome_holder.get("disconnect_finalized"):
+                return
+            outcome_holder["disconnect_finalized"] = True
+            terminal_state = "client_disconnected"
+            stream_error = "client disconnected before stream completion"
+            ctx["terminal_state"] = terminal_state
+            if outcome_holder.get("request_logged"):
+                if reqlog is None:
+                    return
+                original = dict(outcome_holder.get("stream_log_response") or {})
+                corrected = {**original, "terminal_state": terminal_state}
+                await asyncio.to_thread(
+                    reqlog.update_terminal,
+                    ctx["req_id"],
+                    status="error",
+                    delivery_state=ctx.get("delivery_state", "response_started"),
+                    error=stream_error,
+                    response=corrected,
+                    latency_ms=(time.time() - start) * 1000.0,
+                )
+                metrics.inc("polygate_stream_terminal_total", {"state": terminal_state})
+                return
+
+            finalize_outcome = outcome_holder.get("callback")
+            if callable(finalize_outcome):
+                finalize_outcome(terminal_state)
+            await resp.aclose()
+            latency = (time.time() - start) * 1000.0
+            _, stats_persisted = await _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                prompt=int(usage.get("prompt_tokens", 0)),
+                completion=int(usage.get("completion_tokens", 0)),
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+                ctx=ctx,
+                billable=True,
+                cached_prompt_tokens=int(usage.get("cached_tokens", 0) or 0),
+            )
+            response_log = {
+                "stream": True,
+                "usage": dict(usage),
+                "terminal_state": terminal_state,
+            }
+            request_persisted = await _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                200,
+                latency,
+                request_for_log,
+                response_log,
+                stream_error,
+                upstream_model=cand.upstream_model,
+            )
+            outcome_holder["stream_log_response"] = response_log
+            outcome_holder["request_logged"] = bool(request_persisted)
+            if not stats_persisted or not request_persisted:
+                metrics.inc("polygate_stream_terminal_total", {"state": "persistence_error"})
+            else:
+                metrics.inc("polygate_stream_terminal_total", {"state": terminal_state})
+
+        outcome_holder["disconnect_finalizer"] = _finalize_disconnect
+
         async def gen():
-            nonlocal usage, stream_error, terminal_state, buffer, parse_error
+            nonlocal usage
+            terminal_state = "incomplete"
+            stream_error: str | None = None
+            terminal_event: bytes | None = None
+            error_event: bytes | None = None
+            pending_exception: BaseException | None = None
+            pending_read: asyncio.Task | None = None
+            bytes_sent = 0
+            max_bytes = int(ctx.get("max_response_bytes") or 0)
+            endpoint = str(ctx.get("endpoint") or "")
+            heartbeat_interval = min(
+                15.0,
+                max(0.1, float(ctx.get("total_timeout") or 15.0) / 20.0),
+            )
             try:
                 response_iter = resp.aiter_bytes()
                 while True:
@@ -1754,108 +2378,195 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                     if remaining <= 0:
                         raise TimeoutError
                     try:
-                        chunk = await asyncio.wait_for(anext(response_iter), timeout=remaining)
+                        if pending_read is None:
+                            pending_read = asyncio.create_task(anext(response_iter))
+                        done, _ = await asyncio.wait(
+                            {pending_read},
+                            timeout=min(remaining, heartbeat_interval),
+                        )
+                        if not done:
+                            if remaining <= heartbeat_interval:
+                                raise TimeoutError
+                            # SSE comments are protocol-neutral but force the
+                            # ASGI send path to observe a downstream closure.
+                            yield b": keep-alive\n\n"
+                            continue
+                        chunk = pending_read.result()
+                        pending_read = None
                     except StopAsyncIteration:
                         break
-                    # Each chunk is split once; only the incomplete final line
-                    # is retained, rather than repeatedly copying the stream.
-                    scan_offset = 0
-                    while True:
-                        end = chunk.find(b"\n", scan_offset)
-                        if end < 0:
-                            buffer += chunk[scan_offset:]
-                            break
-                        line = buffer + chunk[scan_offset:end]
-                        buffer = b""
-                        if len(line) <= MAX_SSE_EVENT_BYTES:
+                    bytes_sent += len(chunk)
+                    if max_bytes > 0 and bytes_sent > max_bytes:
+                        raise GatewayError(
+                            502,
+                            f"upstream stream exceeded the {max_bytes}-byte response limit",
+                            error_type="api_error",
+                            code="upstream_response_too_large",
+                        )
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_SSE_EVENT_BYTES and b"\n\n" not in buffer and b"\r\n\r\n" not in buffer:
+                        raise GatewayError(
+                            502,
+                            "upstream SSE event exceeded size limit",
+                            error_type="api_error",
+                            code="invalid_stream",
+                        )
+                    while (event := _pop_sse_event(buffer)) is not None:
+                        if len(event) > MAX_SSE_EVENT_BYTES:
+                            raise GatewayError(
+                                502,
+                                "upstream SSE event exceeded size limit",
+                                error_type="api_error",
+                                code="invalid_stream",
+                            )
+                        for line in event.splitlines():
                             usage = _extract_stream_usage(line, usage)
-                        else:
-                            parse_error = "upstream SSE event exceeded size limit"
-                        scan_offset = end + 1
-                    if len(buffer) > MAX_SSE_EVENT_BYTES:
-                        parse_error = "upstream SSE event exceeded size limit"
-                        buffer = b""
-                    yield chunk
-                if buffer:
-                    usage = _extract_stream_usage(buffer, usage)
-                if parse_error and not stream_error:
-                    stream_error = parse_error
+                        state_for_event = _stream_terminal_state(event, endpoint)
+                        if state_for_event is not None:
+                            terminal_state = state_for_event
+                            terminal_event = event
+                            if state_for_event != "done":
+                                stream_error = f"upstream stream terminal: {state_for_event}"
+                            raise StopAsyncIteration
+                        yield event
+                else:
+                    pass
+                if buffer and terminal_state == "incomplete":
+                    for line in bytes(buffer).splitlines():
+                        usage = _extract_stream_usage(line, usage)
+                    state_for_event = _stream_terminal_state(bytes(buffer), endpoint)
+                    if state_for_event is not None:
+                        terminal_state = state_for_event
+                        terminal_event = bytes(buffer)
+                        if state_for_event != "done":
+                            stream_error = f"upstream stream terminal: {state_for_event}"
+                    buffer.clear()
+                if terminal_state == "incomplete":
                     terminal_state = "protocol_error"
-                    err_payload = json.dumps(
-                        {
-                            "error": {
-                                "message": stream_error,
-                                "type": "upstream_stream_error",
-                                "code": "invalid_stream",
-                            }
-                        },
-                        ensure_ascii=False,
+                    stream_error = "upstream stream ended without an explicit terminal event"
+                    error_event = _stream_gateway_error_event(
+                        stream_error,
+                        code="invalid_stream",
                     )
-                    yield f"data: {err_payload}\n\n".encode()
-                elif not stream_error:
-                    terminal_state = "done"
-            except (asyncio.CancelledError, GeneratorExit):
-                terminal_state = "client_disconnected"
-                stream_error = "client disconnected"
-                raise
+            except StopAsyncIteration:
+                # Terminal event detected. Its bytes are emitted only after
+                # accounting and request metadata have committed successfully.
+                pass
+            except (asyncio.CancelledError, GeneratorExit) as exc:
+                if disconnect_event.is_set():
+                    terminal_state = "client_disconnected"
+                    stream_error = "client disconnected"
+                else:
+                    terminal_state = "cancelled"
+                    stream_error = "stream generation cancelled"
+                pending_exception = exc
             except TimeoutError:
                 terminal_state = "timeout"
                 stream_error = "total request deadline exceeded"
-                err_payload = json.dumps(
-                    {
-                        "error": {
-                            "message": stream_error,
-                            "type": "service_unavailable",
-                            "code": "request_timeout",
-                        }
-                    },
-                    ensure_ascii=False,
+                error_event = _stream_gateway_error_event(
+                    stream_error,
+                    code="request_timeout",
+                    error_type="service_unavailable",
                 )
-                yield f"data: {err_payload}\n\n".encode()
             except Exception as exc:
                 terminal_state = "upstream_error"
-                stream_error = str(exc)
-                err_payload = json.dumps(
-                    {"error": {"message": stream_error, "type": "upstream_stream_error"}},
-                    ensure_ascii=False,
-                )
-                yield f"data: {err_payload}\n\n".encode()
-            finally:
-                await resp.aclose()
-                latency = (time.time() - start) * 1000
-                _record_stats(
-                    model_name,
-                    cand.provider_name,
-                    "error" if stream_error else "ok",
-                    prompt=usage["prompt_tokens"],
-                    completion=usage["completion_tokens"],
-                    latency_ms=latency,
-                    key_label=key_label,
-                    client=client_name,
-                    budget_ticket=budget_ticket,
-                    ctx=ctx,
-                    billable=True,
-                )
-                _log_request(
-                    ctx,
-                    cand.provider_name,
-                    model_name,
-                    key_label,
-                    "error" if stream_error else "ok",
-                    200,
-                    latency,
-                    request_for_log,
-                    {"stream": True, "usage": usage, "terminal_state": terminal_state},
+                stream_error = str(exc) or type(exc).__name__
+                code = getattr(exc, "code", None) or "invalid_stream"
+                error_event = _stream_gateway_error_event(
                     stream_error,
-                    upstream_model=cand.upstream_model,
+                    code=str(code),
                 )
+            finally:
+                if pending_read is not None and not pending_read.done():
+                    pending_read.cancel()
+                    await asyncio.gather(pending_read, return_exceptions=True)
+                await resp.aclose()
+
+            if outcome_holder.get("disconnect_finalized"):
+                if pending_exception is not None:
+                    raise pending_exception
+                return
+
+            latency = (time.time() - start) * 1000
+            upstream_terminal_state = terminal_state
+            finalize_outcome = outcome_holder.get("callback")
+            if callable(finalize_outcome):
+                finalize_outcome(upstream_terminal_state)
+            status = "ok" if terminal_state == "done" else "error"
+            ctx["terminal_state"] = terminal_state
+            _, stats_persisted = await _record_stats(
+                model_name,
+                cand.provider_name,
+                status,
+                prompt=usage["prompt_tokens"],
+                completion=usage["completion_tokens"],
+                latency_ms=latency,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+                ctx=ctx,
+                billable=True,
+                cached_prompt_tokens=int(usage.get("cached_tokens", 0) or 0),
+            )
+            request_persisted = await _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                status,
+                200,
+                latency,
+                request_for_log,
+                stream_log_response := {
+                    "stream": True,
+                    "usage": usage,
+                    "terminal_state": terminal_state,
+                    "bytes": bytes_sent,
+                },
+                stream_error,
+                upstream_model=cand.upstream_model,
+            )
+            if not stats_persisted or not request_persisted:
+                terminal_state = "persistence_error"
+                stream_error = "stream completed but durable request/cost persistence failed"
+                error_event = _stream_gateway_error_event(
+                    stream_error,
+                    code="persistence_failed",
+                    error_type="service_unavailable",
+                )
+                terminal_event = None
+                metrics.inc(
+                    "polygate_stream_terminal_total",
+                    {"state": terminal_state},
+                )
+            else:
                 metrics.inc("polygate_stream_terminal_total", {"state": terminal_state})
+            outcome_holder["stream_log_response"] = stream_log_response
+            outcome_holder["request_logged"] = bool(request_persisted)
+
+            if pending_exception is not None:
+                raise pending_exception
+            if terminal_state == "done" and terminal_event is not None:
+                yield terminal_event
+            elif terminal_event is not None:
+                yield terminal_event
+            elif error_event is not None:
+                yield error_event
 
         headers_out = _upstream_headers(resp)
         headers_out["X-Request-ID"] = ctx["req_id"]
         headers_out["X-Polygate-Provider"] = _header_text(cand.provider_name)
         headers_out["X-Polygate-Upstream-Model"] = _header_text(cand.upstream_model)
-        return StreamingResponse(gen(), media_type="text/event-stream", headers=headers_out)
+        response = _DisconnectAwareStreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers=headers_out,
+            disconnect_event=disconnect_event,
+            outcome_holder=outcome_holder,
+        )
+        response._polygate_deferred_outcome = True
+        response._polygate_outcome_holder = outcome_holder
+        return response
 
     async def _forward_transcription(
         cand: Candidate,
@@ -1870,8 +2581,9 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     ) -> JSONResponse:
         # 每次上游尝试生成独立 req_id，避免多候选重试时日志 req_id 冲突
         ctx["req_id"] = uuid.uuid4().hex
+        ctx["route_pricing"] = dict(cand.route_pricing)
         ctx["delivery_state"] = "not_sent"
-        _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
+        await _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
         start = time.time()
         key_label = mask_key(cand.api_key)
         client_name = ctx.get("client", "")
@@ -1882,18 +2594,21 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         payload_data = {**extra, "model": cand.upstream_model}
         files = {"file": (filename, content, content_type)}
         request_for_log = {**extra, "model": model_name}
+        ctx["billing_units"] = {"requests": 1.0}
         try:
-            resp = await client.post(
+            upstream_request = client.build_request(
+                "POST",
                 url or cand.provider.transcriptions_url,
                 data=payload_data,
                 files=files,
                 headers=headers,
                 timeout=_timeout_for(cand.provider),
             )
+            resp = await client.send(upstream_request, stream=True)
             ctx["delivery_state"] = "response_started"
         except httpx.HTTPError as exc:
             ctx["delivery_state"] = _delivery_state_for_error(exc)
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1902,7 +2617,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1923,7 +2638,10 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         latency = (time.time() - start) * 1000
         if resp.status_code >= 400:
-            _record_stats(
+            raw = await _bounded_error_bytes(resp)
+            await resp.aclose()
+            error_text = raw[:500].decode("utf-8", "replace")
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -1933,7 +2651,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -1943,51 +2661,123 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 latency,
                 request_for_log,
                 None,
-                resp.text[:500],
+                error_text,
                 upstream_model=cand.upstream_model,
             )
             raise UpstreamError(
                 resp.status_code,
-                resp.text[:500],
-                body=resp.content,
+                error_text,
+                body=raw,
                 headers=_upstream_headers(resp),
                 delivery_state=ctx["delivery_state"],
             )
 
-        try:
-            data = resp.json()
-        except Exception as exc:
-            msg = f"upstream returned non-JSON response with status {resp.status_code}: {resp.text[:200]}"
-            _record_stats(
+        limit = int(ctx.get("max_response_bytes") or 0)
+
+        async def outcome_unknown(code: str, message: str) -> None:
+            """A 2xx transcription may already have run; never replay it."""
+            await resp.aclose()
+            ctx["delivery_state"] = "outcome_unknown"
+            elapsed_ms = (time.time() - start) * 1000
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
-                latency_ms=latency,
+                latency_ms=elapsed_ms,
                 key_label=key_label,
                 client=client_name,
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
                 key_label,
                 "error",
                 502,
-                latency,
+                elapsed_ms,
+                request_for_log,
+                None,
+                message,
+                upstream_model=cand.upstream_model,
+            )
+            raise GatewayError(
+                502,
+                message,
+                error_type="api_error",
+                code=code,
+            )
+
+        declared_length = resp.headers.get("content-length")
+        if limit > 0 and declared_length:
+            try:
+                declared = int(declared_length)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > limit:
+                await outcome_unknown(
+                    "upstream_response_too_large",
+                    f"upstream response exceeds client limit ({declared}/{limit} bytes)",
+                )
+        try:
+            raw = await _read_limited_response(resp, limit)
+        except UpstreamResponseTooLarge:
+            await outcome_unknown(
+                "upstream_response_too_large",
+                f"upstream response exceeded the {limit}-byte client limit",
+            )
+        except httpx.HTTPError as exc:
+            await outcome_unknown(
+                "upstream_outcome_unknown",
+                "upstream outcome unknown; automatic retry was suppressed",
+            )
+            raise AssertionError("unreachable") from exc
+
+        await resp.aclose()
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, UnicodeError):
+            ctx["delivery_state"] = "outcome_unknown"
+            msg = (
+                f"upstream returned non-JSON response with status {resp.status_code}: "
+                f"{raw[:200].decode('utf-8', 'replace')}"
+            )
+            elapsed_ms = (time.time() - start) * 1000
+            await _record_stats(
+                model_name,
+                cand.provider_name,
+                "error",
+                latency_ms=elapsed_ms,
+                key_label=key_label,
+                client=client_name,
+                budget_ticket=budget_ticket,
+                ctx=ctx,
+            )
+            await _log_request(
+                ctx,
+                cand.provider_name,
+                model_name,
+                key_label,
+                "error",
+                502,
+                elapsed_ms,
                 request_for_log,
                 None,
                 msg,
                 upstream_model=cand.upstream_model,
             )
-            raise UpstreamError(
+            raise GatewayError(
                 502,
-                msg,
-                delivery_state=ctx["delivery_state"],
-            ) from exc
+                "upstream outcome unknown; automatic retry was suppressed",
+                error_type="api_error",
+                code="upstream_outcome_unknown",
+            ) from None
 
-        _record_stats(
+        ctx["billing_units"] = _billing_units(
+            ctx.get("endpoint", ""), request_for_log, data
+        )
+        await _record_stats(
             model_name,
             cand.provider_name,
             "ok",
@@ -1997,7 +2787,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             budget_ticket=budget_ticket,
             ctx=ctx,
         )
-        _log_request(
+        await _log_request(
             ctx,
             cand.provider_name,
             model_name,
@@ -2026,14 +2816,16 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     ) -> StreamingResponse:
         """Stream an opaque upstream response such as generated audio."""
         ctx["req_id"] = uuid.uuid4().hex
+        ctx["route_pricing"] = dict(cand.route_pricing)
         ctx["delivery_state"] = "not_sent"
-        _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
+        await _bind_budget_attempt(ctx.get("budget_ticket"), ctx, cand.provider_name)
         started = time.time()
         headers = cand.provider.headers(cand.api_key)
         key_label = mask_key(cand.api_key)
         client_name = ctx.get("client", "")
         budget_ticket = ctx.get("budget_ticket")
         request_for_log = log_request if log_request is not None else payload
+        ctx["billing_units"] = _billing_units(ctx.get("endpoint", ""), request_for_log)
         request = client.build_request(
             "POST",
             url,
@@ -2046,7 +2838,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             ctx["delivery_state"] = "response_started"
         except httpx.HTTPError as exc:
             ctx["delivery_state"] = _delivery_state_for_error(exc)
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -2055,7 +2847,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -2078,7 +2870,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             raw = await _bounded_error_bytes(resp)
             await resp.aclose()
             latency = (time.time() - started) * 1000
-            _record_stats(
+            await _record_stats(
                 model_name,
                 cand.provider_name,
                 "error",
@@ -2088,7 +2880,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 budget_ticket=budget_ticket,
                 ctx=ctx,
             )
-            _log_request(
+            await _log_request(
                 ctx,
                 cand.provider_name,
                 model_name,
@@ -2110,6 +2902,46 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             )
 
         media_type = resp.headers.get("content-type") or "application/octet-stream"
+        limit = int(ctx.get("max_response_bytes") or 0)
+        declared_length = resp.headers.get("content-length")
+        if limit > 0 and declared_length:
+            try:
+                declared = int(declared_length)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > limit:
+                await resp.aclose()
+                ctx["delivery_state"] = "outcome_unknown"
+                msg = f"upstream binary response exceeds client limit ({declared}/{limit} bytes)"
+                await _record_stats(
+                    model_name,
+                    cand.provider_name,
+                    "error",
+                    latency_ms=(time.time() - started) * 1000,
+                    key_label=key_label,
+                    client=client_name,
+                    budget_ticket=budget_ticket,
+                    ctx=ctx,
+                )
+                await _log_request(
+                    ctx,
+                    cand.provider_name,
+                    model_name,
+                    key_label,
+                    "error",
+                    502,
+                    (time.time() - started) * 1000,
+                    request_for_log,
+                    None,
+                    msg,
+                    upstream_model=cand.upstream_model,
+                )
+                raise GatewayError(
+                    502,
+                    msg,
+                    error_type="api_error",
+                    code="upstream_response_too_large",
+                )
         bytes_sent = 0
         stream_deadline = float(
             ctx.get("deadline_monotonic") or time.monotonic() + state.total_timeout
@@ -2129,6 +2961,10 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                     except StopAsyncIteration:
                         break
                     bytes_sent += len(chunk)
+                    if limit > 0 and bytes_sent > limit:
+                        raise UpstreamResponseTooLarge(
+                            f"upstream response exceeded the {limit}-byte client limit"
+                        )
                     yield chunk
             except (asyncio.CancelledError, GeneratorExit):
                 error = "client disconnected"
@@ -2139,7 +2975,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             finally:
                 await resp.aclose()
                 latency = (time.time() - started) * 1000
-                _record_stats(
+                await _record_stats(
                     model_name,
                     cand.provider_name,
                     "error" if error else "ok",
@@ -2150,7 +2986,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                     ctx=ctx,
                     billable=True,
                 )
-                _log_request(
+                await _log_request(
                     ctx,
                     cand.provider_name,
                     model_name,
@@ -2192,7 +3028,30 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         circuit_open = False
         failed_providers: set[str] = set()
         retry_after_values: list[float] = []
+
+        def _record_stream_terminal(outcome: str) -> None:
+            """Settle breaker state only after the stream has really ended."""
+            nonlocal circuit, key_breaker
+            if outcome == "done":
+                if circuit is not None:
+                    circuit.record_success()
+                if key_breaker is not None:
+                    key_breaker.record_success()
+            elif outcome in {
+                "timeout",
+                "upstream_error",
+                "protocol_error",
+                "incomplete",
+            }:
+                if circuit is not None:
+                    _record_circuit_failure(circuit, provider_name)
+                if key_breaker is not None:
+                    key_breaker.record_failure()
+            # client_disconnected is deliberately neutral: the provider did
+            # not fail, and we do not have evidence of a completed response.
+
         for _attempt, cand in enumerate(cands[: snapshot.max_attempts]):
+            provider_name = cand.provider_name
             if cand.provider_name in failed_providers:
                 continue
             remaining = deadline - time.monotonic()
@@ -2230,6 +3089,13 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                         504, f"total request timeout for model '{model_name}'", error_type="service_unavailable"
                     )
                 result = await asyncio.wait_for(fn(cand), timeout=remaining)
+                if isinstance(result, StreamingResponse) and getattr(
+                    result, "_polygate_deferred_outcome", False
+                ):
+                    # HTTP headers are not completion proof for SSE.  A stream
+                    # may still truncate, time out, or end without [DONE].
+                    result._polygate_outcome_holder["callback"] = _record_stream_terminal
+                    return result
                 if circuit is not None:
                     circuit.record_success()
                 if key_breaker is not None:
@@ -2381,6 +3247,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         snapshot=None,
         budget_ticket: dict | None = None,
         requirements: set[str] | None = None,
+        request: Request | None = None,
+        policy=None,
     ):
         snapshot = snapshot or state.current
         try:
@@ -2390,16 +3258,17 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             _ensure_model_kind(snapshot, body.model, {"chat"})
             cands = snapshot.router.candidates(body.model, required)
         except Exception:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             raise
         if not cands:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             _raise_no_candidates(snapshot, body.model, required)
         if body.stream and snapshot.stream_include_usage:
             public_payload.setdefault("stream_options", {"include_usage": True})
         ctx = _new_request_ctx(
-            "/v1/chat/completions", client_name, budget_ticket, snapshot
+            "/v1/chat/completions", client_name, budget_ticket, snapshot, policy=policy
         )
+        ctx["request"] = request
 
         async def fn(cand: Candidate):
             # 每次用独立的副本，绝不 mutate 原始对外 payload（否则日志/重放会拿到上游模型名）
@@ -2412,11 +3281,19 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         try:
             result = await _try_all(cands, body.model, fn, snapshot)
-            stats.record_request(body.model, "ok", client_name)
+            stats.record_request(
+                body.model,
+                "ok",
+                policy.quota_key if policy is not None else client_name,
+            )
             return result
         except (Exception, asyncio.CancelledError):
-            stats.record_request(body.model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
+            stats.record_request(
+                body.model,
+                "error",
+                policy.quota_key if policy is not None else client_name,
+            )
+            await _release_budget_ticket(budget_ticket)
             raise
 
     async def _handle_embeddings(
@@ -2425,6 +3302,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         snapshot=None,
         budget_ticket: dict | None = None,
         requirements: set[str] | None = None,
+        policy=None,
     ):
         snapshot = snapshot or state.current
         try:
@@ -2434,13 +3312,15 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             _ensure_model_kind(snapshot, body.model, {"embeddings"})
             cands = snapshot.router.candidates(body.model, required)
         except Exception:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             raise
 
         if not cands:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             _raise_no_candidates(snapshot, body.model, required)
-        ctx = _new_request_ctx("/v1/embeddings", client_name, budget_ticket, snapshot)
+        ctx = _new_request_ctx(
+            "/v1/embeddings", client_name, budget_ticket, snapshot, policy=policy
+        )
 
         async def fn(cand: Candidate):
             upstream_payload = {**public_payload, "model": cand.upstream_model}
@@ -2455,11 +3335,19 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         try:
             result = await _try_all(cands, body.model, fn, snapshot)
-            stats.record_request(body.model, "ok", client_name)
+            stats.record_request(
+                body.model,
+                "ok",
+                policy.quota_key if policy is not None else client_name,
+            )
             return result
         except (Exception, asyncio.CancelledError):
-            stats.record_request(body.model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
+            stats.record_request(
+                body.model,
+                "error",
+                policy.quota_key if policy is not None else client_name,
+            )
+            await _release_budget_ticket(budget_ticket)
             raise
 
     async def _handle_json_protocol(
@@ -2473,6 +3361,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         budget_ticket: dict | None = None,
         requirements: set[str] | None = None,
         stream_capable: bool = False,
+        request: Request | None = None,
+        policy=None,
     ):
         snapshot = snapshot or state.current
         model = str(getattr(body, "model", "") or "")
@@ -2483,13 +3373,14 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             _ensure_model_kind(snapshot, model, allowed_kinds)
             cands = snapshot.router.candidates(model, required)
         except Exception:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             raise
         if not cands:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             _raise_no_candidates(snapshot, model, required)
 
-        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot)
+        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot, policy=policy)
+        ctx["request"] = request
 
         async def fn(cand: Candidate):
             upstream_payload = {**public_payload, "model": cand.upstream_model}
@@ -2514,11 +3405,19 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         try:
             result = await _try_all(cands, model, fn, snapshot)
-            stats.record_request(model, "ok", client_name)
+            stats.record_request(
+                model,
+                "ok",
+                policy.quota_key if policy is not None else client_name,
+            )
             return result
         except (Exception, asyncio.CancelledError):
-            stats.record_request(model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
+            stats.record_request(
+                model,
+                "error",
+                policy.quota_key if policy is not None else client_name,
+            )
+            await _release_budget_ticket(budget_ticket)
             raise
 
     async def _handle_binary_protocol(
@@ -2530,6 +3429,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         client_name: str = "",
         snapshot=None,
         budget_ticket: dict | None = None,
+        policy=None,
     ):
         snapshot = snapshot or state.current
         model = str(getattr(body, "model", "") or "")
@@ -2538,12 +3438,12 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             _ensure_model_kind(snapshot, model, allowed_kinds)
             cands = snapshot.router.candidates(model)
         except Exception:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             raise
         if not cands:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             _raise_no_candidates(snapshot, model)
-        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot)
+        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot, policy=policy)
 
         async def fn(cand: Candidate):
             upstream_payload = {**public_payload, "model": cand.upstream_model}
@@ -2558,11 +3458,19 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         try:
             result = await _try_all(cands, model, fn, snapshot)
-            stats.record_request(model, "ok", client_name)
+            stats.record_request(
+                model,
+                "ok",
+                policy.quota_key if policy is not None else client_name,
+            )
             return result
         except (Exception, asyncio.CancelledError):
-            stats.record_request(model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
+            stats.record_request(
+                model,
+                "error",
+                policy.quota_key if policy is not None else client_name,
+            )
+            await _release_budget_ticket(budget_ticket)
             raise
 
     async def _handle_audio_multipart(
@@ -2593,19 +3501,20 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot,
             {"model": model, **extra, "file_bytes": len(content)},
             completion_is_relevant=False,
+            request=request,
         )
         try:
             requirements = _normalize_requirements(request.headers.get("x-polygate-require", ""))
             _ensure_model_kind(snapshot, model, allowed_kinds)
             cands = snapshot.router.candidates(model, requirements)
         except Exception:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             raise
         if not cands:
-            _release_budget_ticket(budget_ticket)
+            await _release_budget_ticket(budget_ticket)
             _raise_no_candidates(snapshot, model, requirements)
 
-        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot)
+        ctx = _new_request_ctx(endpoint, client_name, budget_ticket, snapshot, policy=policy)
 
         async def fn(cand: Candidate):
             return await _forward_transcription(
@@ -2621,11 +3530,19 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
         try:
             result = await _try_all(cands, model, fn, snapshot)
-            stats.record_request(model, "ok", client_name)
+            stats.record_request(
+                model,
+                "ok",
+                policy.quota_key if policy is not None else client_name,
+            )
             return result
         except (Exception, asyncio.CancelledError):
-            stats.record_request(model, "error", client_name)
-            _release_budget_ticket(budget_ticket)
+            stats.record_request(
+                model,
+                "error",
+                policy.quota_key if policy is not None else client_name,
+            )
+            await _release_budget_ticket(budget_ticket)
             raise
 
     # ---------- 基础路由 ----------
@@ -2824,10 +3741,20 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
 
     @app.get("/readyz")
     async def readyz():
-        """就绪检查：配置已加载且至少有一个可用的 Provider Key。"""
+        """就绪检查：配置、Provider 和持久化写入链路都可用。"""
         ready = bool(state.providers) and any(p.api_keys for p in state.providers.values())
         if not ready:
             raise HTTPException(status_code=503, detail="not ready: no providers with api keys")
+        if writer is not None:
+            writer_health = writer.snapshot()
+            if not writer_health.get("healthy", False):
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "message": "not ready: durable write pipeline is degraded",
+                        "writer": writer_health,
+                    },
+                )
         return {"status": "ready", "providers": len(state.providers), "models": len(state.models)}
 
     @app.get("/metrics")
@@ -2842,6 +3769,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                     ("polygate_sqlite_dropped_writes_total", {}, float(snapshot["dropped"])),
                     ("polygate_sqlite_failed_writes_total", {}, float(snapshot["failed"])),
                     ("polygate_sqlite_flush_timeouts_total", {}, float(snapshot["flush_timeouts"])),
+                    ("polygate_sqlite_healthy", {}, 1.0 if snapshot.get("healthy") else 0.0),
                 )
             )
         if db_path:
@@ -3093,6 +4021,9 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                 models=payload.models,
                 rpm=payload.rpm,
                 rpm_burst=payload.rpm_burst,
+                tpm=payload.tpm,
+                max_concurrency=payload.max_concurrency,
+                max_response_bytes=payload.max_response_bytes,
                 daily_calls=payload.daily_calls,
                 monthly_calls=payload.monthly_calls,
                 monthly_budget=payload.monthly_budget,
@@ -3239,6 +4170,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             "changed": changed,
             "providers": list(state.providers.keys()),
             "budget": dict(state.budget),
+            "routing": {"capability_mode": state.capability_mode},
             "revision": revision,
             "diff": diff,
         }
@@ -3375,15 +4307,27 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         clients = {}
         for pol in state.client_keys.values():
             name = pol.name or pol.key_prefix or "client"
-            u = await asyncio.to_thread(quota.usage, pol, name) if quota is not None else {}
+            quota_key = pol.quota_key or name
+            u = (
+                await asyncio.to_thread(quota.usage, pol, quota_key)
+                if quota is not None
+                else {}
+            )
             record = client_key_store.get(pol.id)
-            clients[name] = {
+            clients[quota_key] = {
                 "id": pol.id,
+                "name": name,
                 "key_prefix": pol.key_prefix,
                 "workspace": record.workspace if record else "default",
                 "department": record.department if record else "",
                 "models": sorted(pol.models),
                 "rpm": pol.rpm,
+                "tpm": pol.tpm,
+                "max_concurrency": pol.max_concurrency,
+                "active_concurrency": (
+                    quota.active_concurrency(quota_key) if quota is not None else 0
+                ),
+                "max_response_bytes": pol.max_response_bytes,
                 "daily_calls": pol.daily_calls,
                 "monthly_calls": pol.monthly_calls,
                 "monthly_budget": pol.monthly_budget,
@@ -3433,6 +4377,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
                             "model": r.model,
                             "weight": r.weight,
                             "capabilities": sorted(r.capabilities),
+                            "pricing": dict(r.pricing),
                         }
                         for r in routes
                     ],
@@ -3538,34 +4483,41 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
         status: str = Query(None),
         client: str = Query(None),
     ):
-        _check_admin(request)
+        identity = _check_admin(request)
         if reqlog is None:
             return []
-        return await asyncio.to_thread(reqlog.groups, limit, offset, model, status, client)
+        groups = await asyncio.to_thread(
+            reqlog.groups, limit, offset, model, status, client
+        )
+        if _may_view_request_bodies(identity):
+            return groups
+        return [_redact_request_bodies(item) for item in groups]
 
     @app.get("/v1/requests/groups/{group_id}")
     async def get_request_group(group_id: str, request: Request):
-        _check_admin(request)
+        identity = _check_admin(request)
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.group, group_id)
         if not entry:
             raise HTTPException(status_code=404, detail=f"request group not found: {group_id}")
-        return entry
+        return entry if _may_view_request_bodies(identity) else _redact_request_bodies(entry)
 
     @app.get("/v1/requests/{req_id}")
     async def get_request(req_id: str, request: Request):
-        _check_admin(request)
+        identity = _check_admin(request)
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.get, req_id)
         if not entry:
             raise HTTPException(status_code=404, detail=f"request not found: {req_id}")
-        return entry
+        return entry if _may_view_request_bodies(identity) else _redact_request_bodies(entry)
 
     @app.post("/v1/requests/{req_id}/replay")
     async def replay(req_id: str, request: Request):
-        _check_admin(request, "operator")
+        identity = _check_admin(request, "operator")
+        if not _may_view_request_bodies(identity):
+            raise HTTPException(status_code=403, detail="request body viewing is restricted")
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.get, req_id)
@@ -3623,7 +4575,9 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
     @app.post("/v1/replay-lab")
     async def replay_lab(payload: ReplayLabRequest, request: Request):
         """把同一条历史请求依次重放到多个公开模型，并生成对比结果。"""
-        _check_admin(request, "operator")
+        identity = _check_admin(request, "operator")
+        if not _may_view_request_bodies(identity):
+            raise HTTPException(status_code=403, detail="request body viewing is restricted")
         if reqlog is None:
             raise HTTPException(status_code=503, detail="request logging disabled")
         entry = await asyncio.to_thread(reqlog.get, payload.request_id)
@@ -3777,8 +4731,17 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             body.model,
             snapshot,
             body.model_dump(exclude_none=True),
+            request=request,
         )
-        return await _handle_chat(body, client_name, snapshot, budget_ticket, requirements)
+        return await _handle_chat(
+            body,
+            client_name,
+            snapshot,
+            budget_ticket,
+            requirements,
+            request=request,
+            policy=policy,
+        )
 
     @app.post("/v1/embeddings")
     async def embeddings(body: EmbeddingsRequest, request: Request):
@@ -3792,8 +4755,16 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot,
             body.model_dump(exclude_none=True),
             completion_is_relevant=False,
+            request=request,
         )
-        return await _handle_embeddings(body, client_name, snapshot, budget_ticket, requirements)
+        return await _handle_embeddings(
+            body,
+            client_name,
+            snapshot,
+            budget_ticket,
+            requirements,
+            policy=policy,
+        )
 
     @app.post("/v1/responses")
     async def responses(body: ResponsesRequest, request: Request):
@@ -3807,6 +4778,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             body.model,
             snapshot,
             payload,
+            request=request,
         )
         return await _handle_json_protocol(
             body,
@@ -3818,6 +4790,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             budget_ticket=budget_ticket,
             requirements=requirements,
             stream_capable=True,
+            request=request,
+            policy=policy,
         )
 
     @app.post("/v1/images/generations")
@@ -3832,6 +4806,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot,
             body.model_dump(exclude_none=True),
             completion_is_relevant=False,
+            request=request,
         )
         return await _handle_json_protocol(
             body,
@@ -3842,6 +4817,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot=snapshot,
             budget_ticket=budget_ticket,
             requirements=requirements,
+            request=request,
+            policy=policy,
         )
 
     @app.post("/v1/rerank")
@@ -3856,6 +4833,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot,
             body.model_dump(exclude_none=True),
             completion_is_relevant=False,
+            request=request,
         )
         return await _handle_json_protocol(
             body,
@@ -3866,6 +4844,8 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot=snapshot,
             budget_ticket=budget_ticket,
             requirements=requirements,
+            request=request,
+            policy=policy,
         )
 
     @app.post("/v1/completions")
@@ -3889,8 +4869,17 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             chat_req.model,
             snapshot,
             chat_req.model_dump(exclude_none=True),
+            request=request,
         )
-        return await _handle_chat(chat_req, client_name, snapshot, budget_ticket, requirements)
+        return await _handle_chat(
+            chat_req,
+            client_name,
+            snapshot,
+            budget_ticket,
+            requirements,
+            request=request,
+            policy=policy,
+        )
 
     @app.post("/v1/audio/transcriptions")
     async def transcriptions(request: Request):
@@ -3921,6 +4910,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             snapshot,
             body.model_dump(exclude_none=True),
             completion_is_relevant=False,
+            request=request,
         )
         return await _handle_binary_protocol(
             body,
@@ -3930,6 +4920,7 @@ def create_app(config: str | dict | None = None, *, demo: bool | None = None) ->
             client_name=client_name,
             snapshot=snapshot,
             budget_ticket=budget_ticket,
+            policy=policy,
         )
 
     configure_otel(app)
